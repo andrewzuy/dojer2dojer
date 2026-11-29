@@ -4,6 +4,7 @@
 
 pub mod cli;
 pub mod config;
+pub mod debug_log;
 pub mod punch;
 pub mod quic;
 pub mod role;

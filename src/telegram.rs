@@ -668,11 +668,18 @@ impl Telegram {
         let timeout = timeout_secs.to_string();
         let offset_s = self.seen.to_string();
         // `result` of `getUpdates` is the array itself, so `T` is the vec.
-        self.call_with::<Vec<UpdateMessage>>(
-            "getUpdates",
-            &[("timeout", timeout.as_str()), ("offset", offset_s.as_str())],
-        )
-        .await
+        let updates = self
+            .call_with::<Vec<UpdateMessage>>(
+                "getUpdates",
+                &[("timeout", timeout.as_str()), ("offset", offset_s.as_str())],
+            )
+            .await?;
+        debug!(
+            count = updates.len(),
+            offset = self.seen,
+            "getUpdates returned updates"
+        );
+        Ok(updates)
     }
 
     async fn call_with<T>(&self, method: &str, fields: &[(&str, &str)]) -> Result<T, TelegramError>
@@ -696,6 +703,7 @@ impl Telegram {
             .map_err(|e| TelegramError::Request(format!("{method}: {e}")))?;
         let status = resp.status();
         let raw = resp.text().await.unwrap_or_default();
+        debug!(method, status = status.as_u16(), "telegram API call");
         // Parse the envelope as a plain `Value` and extract fields manually.
         // This sidesteps a serde-derive codegen bug in this toolchain where a
         // generic `ApiEnvelope<T>` struct's derived `Deserialize` mis-parses

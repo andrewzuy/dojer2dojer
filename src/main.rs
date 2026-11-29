@@ -1,10 +1,12 @@
-use p2p_tunnel_lib::{cli, config, supervisor, tui};
+use p2p_tunnel_lib::{cli, config, debug_log, supervisor, tui};
 
 use std::time::Duration;
 
 use clap::Parser;
 use crossterm::tty::IsTty;
 use tracing::info;
+use tracing_subscriber::layer::{Layer, SubscriberExt};
+use tracing_subscriber::util::SubscriberInitExt;
 
 use p2p_tunnel_lib::tui::{TuiEvent, TuiHandle};
 
@@ -26,24 +28,31 @@ async fn main() {
     // + aborted flag) that both the pipeline and the render loop touch, then
     // spawn the render loop on its own thread (it owns the terminal, which is
     // blocking I/O). When the TUI is off, the handle is a no-op and we just
-    // run the plain log path.
-    let handle = if use_tui {
+    // run the plain log path. The render thread signals `render_done` once
+    // it has fully exited (terminal restored) so the exit path can wait for
+    // it — bounded — instead of exiting out from under it.
+    let (handle, render_done) = if use_tui {
         let (handle, rx, mode, aborted) = tui::channel();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         std::thread::Builder::new()
             .name("tui".into())
             .spawn(move || {
                 let _ = tui::run_render_loop(rx, mode, aborted);
+                let _ = done_tx.send(());
             })
             .expect("spawn TUI render thread");
-        handle
+        (handle, Some(done_rx))
     } else {
-        TuiHandle::disabled()
+        (TuiHandle::disabled(), None)
     };
 
     // Logging: RUST_LOG wins if set, then --verbose, then info. When the TUI is
-    // on we switch tracing to `off` so the stderr formatter never interleaves
-    // with the alternate screen — the TUI is the single source of truth and
-    // already surfaces every meaningful stage as an event.
+    // on we switch the stderr formatter to `off` so it never interleaves with
+    // the alternate screen — the TUI is the single source of truth and already
+    // surfaces every meaningful stage as an event. Either way, every event
+    // from the telegram module is ALSO forwarded into the in-process debug
+    // buffer (see debug_log), which the render loop paints into the debug
+    // window.
     let log_level = if use_tui {
         "off"
     } else if cli.verbose {
@@ -51,11 +60,11 @@ async fn main() {
     } else {
         "info"
     };
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| log_level.into()),
-        )
+    let log_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| log_level.into());
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::fmt::layer().with_filter(log_filter))
+        .with(debug_log::CollectorLayer)
         .init();
 
     let result = run(cli, handle.clone()).await;
@@ -67,9 +76,11 @@ async fn main() {
         // exit non-zero. When the TUI is off, print the usual `error:` + hint.
         let chain = format!("{e:#}");
         handle.emit(TuiEvent::Error(chain.clone()));
-        if use_tui {
-            // Give the render loop a beat to paint the error before we exit.
-            std::thread::sleep(Duration::from_secs(3));
+        if let Some(done_rx) = render_done {
+            // Wait (bounded) for the render loop to paint the error, restore
+            // the terminal and signal completion before we exit. Never block
+            // the exit path on a wedged loop — a timeout proceeds regardless.
+            let _ = done_rx.recv_timeout(Duration::from_secs(3));
         } else {
             eprintln!();
             eprintln!("error: {chain}");
@@ -80,19 +91,28 @@ async fn main() {
         std::process::exit(1);
     }
 
-    if use_tui {
+    if let Some(done_rx) = render_done {
         // The run ended cleanly (user abort is the only non-error exit):
         // tell the render loop to close the tunnel panel and restore the
-        // terminal, then give it a beat to paint. (A q/Esc/Ctrl-C in the
-        // prompt editor does not set the quit flag, so without this the
-        // render loop — and the alternate screen — would linger.)
+        // terminal, then wait (bounded) for it to fully exit before we exit.
+        // (A q/Esc/Ctrl-C in the prompt editor does not set the quit flag, so
+        // without this the render loop — and the alternate screen — would
+        // linger.)
         handle.emit(TuiEvent::Done("tunnel closed — goodbye".into()));
-        std::thread::sleep(Duration::from_millis(400));
+        let _ = done_rx.recv_timeout(Duration::from_secs(3));
     }
 }
 
 async fn run(cli: cli::Cli, ui: TuiHandle) -> anyhow::Result<()> {
     let cfg = config::Config::load(&cli.config)?;
+
+    // Fresh debug window for this run: the elapsed clock starts at the top of
+    // the run, and the shared secret (if configured) is registered so every
+    // line stored in the buffer is scrubbed of it.
+    debug_log::init();
+    if let Some(tg) = cfg.telegram.as_ref() {
+        debug_log::set_secret(tg.secret.as_deref().unwrap_or(""));
+    }
 
     ui.emit(TuiEvent::Log(
         tui::LogLevel::Info,

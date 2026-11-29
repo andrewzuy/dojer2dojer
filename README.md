@@ -556,7 +556,19 @@ and the fresh cert fingerprint, and the events panel is a scrolling log.
 The header turns green on `CONNECTED` and red on error (which also fills
 the events panel). Press **`q`** or **Esc** to abort; when a `[telegram]`
 table is configured, **`t`** toggles between Telegram and manual address
-exchange at any time (the status line shows the current mode). It's
+exchange at any time (the status line shows the current mode).
+
+To the right of the main body (on terminals wide enough — 100+ columns —)
+is a **Telegram debug window** that shows a timestamped timeline of every
+event in the `telegram` module — each `getMe`/`sendMessage`/`getUpdates`
+round trip, the readiness handshake (and which side passed or timed out),
+role/address classification (and what got rejected), and the high-level
+pipeline events mirrored into it. The bot token and the shared secret
+are scrubbed out of every line before it is stored. Press **`d`** to hide
+or show the window (the **`Ctrl-d`** key also toggles it while a prompt
+is being edited) and **`c`** to clear it. The debug lines are always
+kept in-process (bounded to the last 200 lines), even when the window is
+hidden, so toggling it back on shows recent history. It's
 auto-enabled only when stdout is a TTY — when piped or redirected the
 original plain logging is used, and `--no-tui` forces that path while
 `--tui` forces the UI (handy for testing). When the TUI is active, `tracing`
@@ -770,7 +782,8 @@ probe client.
     ├── quic.rs                # certs, verifier, endpoint, connect/accept
     ├── tunnel.rs              # TCP↔QUIC bridges (client + server sides)
     ├── telegram.rs            # Telegram bot-to-bot signaling (READY + ROLE + address)
-    ├── tui.rs                 # ratatui/crossterm render loop, setup screen, inline prompt editor
+    ├── debug_log.rs           # bounded scrubbed ring buffer + tracing collector layer feeding the debug window
+    ├── tui.rs                 # ratatui/crossterm render loop, setup screen, inline prompt editor, debug window
     └── tui_state.rs           # TUI state (phases, logs, setup form) shared via an event channel
 ```
 

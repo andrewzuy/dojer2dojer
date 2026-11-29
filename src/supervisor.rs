@@ -92,6 +92,12 @@ struct AttemptReport {
 /// The v2 startup-setup + supervisor loop.
 pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> {
     // ── Startup setup (v2): role + setting + channel, before the loop. ──
+    // Seed the exchange-mode flag up front so the first frames (and the
+    // setup screen's own pre-fill) agree with the CLI/config resolution,
+    // not the hardcoded manual default in `channel()`.
+    if let Ok(resolved) = setup::resolve_channel(cli, cfg) {
+        ui.set_exchange_mode(resolved);
+    }
     ui.emit(TuiEvent::Phase(Phase::Setup, PhaseStatus::Active));
     let mut setup = match setup::setup_tui(cfg, cli, ui, false) {
         Ok(SetupOutcome::Submit(vs)) => validated_to_setup(vs),
@@ -349,10 +355,12 @@ async fn run_attempt(
     // 4. Hole punch. A punch failure is transient — the peer may be down or
     //    the binding expired; the supervisor retries.
     ui.emit(TuiEvent::Phase(Phase::Punch, PhaseStatus::Active));
-    match punch(&socket, peer_addr, cfg)
-        .instrument(tracing::info_span!("punch", %peer_addr))
-        .await
-    {
+    let punch_result = tokio::select! {
+        r = punch(&socket, peer_addr, cfg)
+            .instrument(tracing::info_span!("punch", %peer_addr)) => r,
+        _ = wait_aborted(ui) => Err(anyhow::anyhow!("aborted by the user")),
+    };
+    match punch_result {
         Ok(()) => {
             ui.emit(TuiEvent::Phase(Phase::Punch, PhaseStatus::Done));
         }
@@ -402,9 +410,11 @@ async fn run_attempt(
             };
             ui.emit(TuiEvent::Target(target.to_string()));
             info!("waiting for the peer's QUIC connection…");
-            quic::accept(&endpoint)
-                .instrument(tracing::info_span!("quic_handshake"))
-                .await
+            tokio::select! {
+                r = quic::accept(&endpoint)
+                    .instrument(tracing::info_span!("quic_handshake")) => r,
+                _ = wait_aborted(ui) => Err(anyhow::anyhow!("aborted by the user")),
+            }
         }
         Role::Client => {
             let Setting::Client(port) = setup.setting else {
@@ -412,9 +422,11 @@ async fn run_attempt(
             };
             ui.emit(TuiEvent::LocalPort(port));
             info!("initiating QUIC connection to peer…");
-            quic::connect(&endpoint, peer_addr)
-                .instrument(tracing::info_span!("quic_handshake"))
-                .await
+            tokio::select! {
+                r = quic::connect(&endpoint, peer_addr)
+                    .instrument(tracing::info_span!("quic_handshake")) => r,
+                _ = wait_aborted(ui) => Err(anyhow::anyhow!("aborted by the user")),
+            }
         }
     };
 
@@ -618,10 +630,12 @@ async fn resolve_addrs_telegram(
     //     fails here, abort with the error — the root cause is an unreachable
     //     STUN server, not Telegram.
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Active));
-    let public_addr = discover_public_addr(socket, &cfg.stun_servers)
-        .instrument(tracing::info_span!("stun"))
-        .await
-        .context("STUN discovery failed during the Telegram address exchange")?;
+    let public_addr = tokio::select! {
+        r = discover_public_addr(socket, &cfg.stun_servers)
+            .instrument(tracing::info_span!("stun")) => r,
+        _ = wait_aborted(ui) => return Err(anyhow::anyhow!("aborted by the user")),
+    }
+    .context("STUN discovery failed during the Telegram address exchange")?;
     info!(%public_addr, "discovered public address");
     ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Done));
@@ -679,9 +693,11 @@ async fn resolve_addrs_manual(
     prev_addr_hint: Option<SocketAddr>,
 ) -> anyhow::Result<(SocketAddr, SocketAddr)> {
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Active));
-    let public_addr = discover_public_addr(socket, &cfg.stun_servers)
-        .instrument(tracing::info_span!("stun"))
-        .await?;
+    let public_addr = tokio::select! {
+        r = discover_public_addr(socket, &cfg.stun_servers)
+            .instrument(tracing::info_span!("stun")) => r,
+        _ = wait_aborted(ui) => return Err(anyhow::anyhow!("aborted by the user")),
+    }?;
     info!(%public_addr, "discovered public address");
     ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Done));

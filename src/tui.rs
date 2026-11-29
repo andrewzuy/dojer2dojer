@@ -47,6 +47,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 use ratatui::{Frame, Terminal};
 
+use crate::debug_log;
 use crate::tui_state::{
     ExchangeMode, FormKey, Phase, PhaseStatus, SetupField, TuiState, ValidatedSetup,
 };
@@ -177,6 +178,19 @@ impl TuiHandle {
     }
 
     pub fn emit(&self, ev: TuiEvent) {
+        // Mirror high-level pipeline events into the Telegram debug buffer too:
+        // the raw tracing lines (see debug_log) show the details, while these
+        // coarse lines show the story — so the debug window is a complete
+        // timeline of the run, not just of the telegram module.
+        if let TuiEvent::Log(level, msg) = &ev {
+            let tag = match level {
+                LogLevel::Debug => "D",
+                LogLevel::Info => "I",
+                LogLevel::Warn => "W",
+                LogLevel::Error => "E",
+            };
+            debug_log::push(tag, msg.clone());
+        }
         if let Some(tx) = &self.tx {
             // The receiver always owns the channel for the process lifetime,
             // so a closed sender is only a problem if the render loop exited
@@ -227,6 +241,13 @@ impl TuiHandle {
     pub fn ask_setup(&self, form: crate::tui_state::SetupForm) -> Option<SetupOutcome> {
         let tx = self.tx.as_ref()?;
         let (reply_tx, reply_rx) = mpsc::channel();
+        // Reflect the form's initial channel so the pre-submit footer and the
+        // render loop's `state.exchange_mode` agree with what the operator is
+        // about to confirm.
+        self.mode.store(
+            form.channel.to_bits(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
         tx.send(TuiEvent::Setup { form, reply_tx }).ok()?;
         reply_rx.recv().ok()
     }
@@ -394,6 +415,26 @@ pub fn run_render_loop(
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
+    let result = run_loop(&mut terminal, rx, mode, aborted);
+
+    // Always restore the terminal, whatever happened inside the loop — a
+    // draw or poll error must not leave raw mode / the alternate screen
+    // active behind a dead pipeline.
+    let _ = disable_raw_mode();
+    let _ = execute!(terminal.backend_mut(), LeaveAlternateScreen);
+    let _ = terminal.show_cursor();
+
+    result
+}
+
+/// The render-loop body: draws frames and folds events until the pipeline
+/// signals `Done`/`Error` or the user quits (`q`/Esc/Ctrl-C).
+fn run_loop(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    rx: mpsc::Receiver<TuiEvent>,
+    mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
+    aborted: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> std::io::Result<()> {
     let mut quit = false;
     loop {
         // Drain any pending events before drawing. A `Prompt` request is
@@ -408,13 +449,13 @@ pub fn run_render_loop(
                 TuiEvent::Prompt { prompt, reply_tx } => {
                     drop(state); // release the lock while we touch the terminal
                     let available = terminal_state_telegram();
-                    let outcome = prompt_editor(&mut terminal, &prompt, &mode, available);
+                    let outcome = prompt_editor(terminal, &prompt, &mode, available);
                     let _ = reply_tx.send(outcome);
                     state = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
                 }
                 TuiEvent::Setup { form, reply_tx } => {
                     drop(state); // release the lock while we touch the terminal
-                    let outcome = setup_screen(&mut terminal, form, &mode);
+                    let outcome = setup_screen(terminal, form, &mode);
                     let _ = reply_tx.send(outcome);
                     state = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
                     // The screen is closed — the main rendering resumes.
@@ -426,8 +467,14 @@ pub fn run_render_loop(
         drop(state);
 
         // Draw, then poll the terminal with a short timeout so we stay
-        // responsive to keyboard input without busy-spinning.
+        // responsive to keyboard input without busy-spinning. The quit/done
+        // check must happen BEFORE the poll below — a quiet poll would
+        // `continue` past it and spin forever on a finished run.
         terminal.draw(draw)?;
+
+        if quit || terminal_state_done() {
+            break;
+        }
 
         let key_event = match crossterm::event::poll(std::time::Duration::from_millis(60))? {
             true => event::read()?,
@@ -464,6 +511,17 @@ pub fn run_render_loop(
                     LogLevel::Info,
                     format!("address exchange mode: {}", next.as_str()),
                 );
+                debug_log::push(
+                    "I",
+                    format!("address exchange mode: {}", next.as_str()),
+                );
+            } else if matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
+                let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+                s.show_debug = !s.show_debug;
+            } else if matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C')) {
+                // `c` clears the debug buffer (the main event log keeps its own
+                // bounded history).
+                debug_log::clear();
             }
         }
 
@@ -471,11 +529,6 @@ pub fn run_render_loop(
             break;
         }
     }
-
-    // Restore the terminal even on the error path.
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
 
     Ok(())
 }
@@ -520,6 +573,14 @@ fn prompt_editor(
                 break PromptOutcome::Aborted;
             }
             KeyCode::Char('c') if ctrl_c(&key) => break PromptOutcome::Aborted,
+            // Ctrl-d: toggle the debug window (a printable 'd' still types).
+            KeyCode::Char('d') | KeyCode::Char('D')
+                if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
+            {
+                let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+                s.show_debug = !s.show_debug;
+                continue;
+            }
             KeyCode::Char('t') | KeyCode::Char('T') if telegram_available => {
                 let cur = ExchangeMode::from_bits(mode.load(std::sync::atomic::Ordering::Relaxed));
                 let next = if cur == ExchangeMode::Telegram {
@@ -528,6 +589,17 @@ fn prompt_editor(
                     ExchangeMode::Telegram
                 };
                 mode.store(next.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+                s.exchange_mode = next;
+                s.push_log(
+                    LogLevel::Info,
+                    format!("address exchange mode: {}", next.as_str()),
+                );
+                drop(s);
+                debug_log::push(
+                    "I",
+                    format!("address exchange mode: {}", next.as_str()),
+                );
                 break PromptOutcome::ModeToggled;
             }
             KeyCode::Char(c) if c.is_ascii_graphic() || c == ' ' => {
@@ -633,7 +705,7 @@ fn form_key(key: &crossterm::event::KeyEvent) -> FormKey {
 fn setup_screen(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     mut form: crate::tui_state::SetupForm,
-    _mode: &std::sync::Arc<std::sync::atomic::AtomicU8>,
+    mode: &std::sync::Arc<std::sync::atomic::AtomicU8>,
 ) -> SetupOutcome {
     let outcome = loop {
         // Reflect the form in the shared state so the main draw (and the
@@ -657,7 +729,26 @@ fn setup_screen(
         }
         match form.apply(form_key(&key)) {
             crate::tui_state::FormKeyOutcome::Submit => match form.submit() {
-                Ok(validated) => break SetupOutcome::Submit(validated),
+                Ok(validated) => {
+                    // Propagate the submitted channel to the shared flag and
+                    // the render state so the connection panel (which re-reads
+                    // the flag every frame) and the manual address-prompt
+                    // fallback (which reads it per iteration) see the channel
+                    // the operator confirmed — not the stale CLI default.
+                    mode.store(
+                        validated.channel.to_bits(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    {
+                        let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
+                        s.exchange_mode = validated.channel;
+                    }
+                    debug_log::push(
+                        "I",
+                        format!("exchange channel: {}", validated.channel.as_str()),
+                    );
+                    break SetupOutcome::Submit(validated);
+                }
                 Err(err) => form.error = Some(err),
             },
             crate::tui_state::FormKeyOutcome::Abort => break SetupOutcome::Abort,
@@ -874,6 +965,28 @@ fn draw_header(f: &mut Frame, area: Rect, state: &TuiState) {
 }
 
 fn draw_body(f: &mut Frame, area: Rect, state: &TuiState) {
+    // Narrow terminals: skip the debug window (the toggle stays available,
+    // the window reappears when the terminal is widened).
+    if state.show_debug && area.width >= DEBUG_MIN_WIDTH {
+        let cols = Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(40), Constraint::Length(48)])
+            .split(area);
+        let main_col = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Length(6), // phase stepper
+                Constraint::Length(8), // connection diagram
+                Constraint::Min(3),    // event log
+            ])
+            .split(cols[0]);
+        draw_phase_stepper(f, main_col[0], state);
+        draw_diagram(f, main_col[1], state);
+        draw_log(f, main_col[2], state);
+        draw_debug_window(f, cols[1]);
+        return;
+    }
+
     let cols = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
@@ -886,6 +999,58 @@ fn draw_body(f: &mut Frame, area: Rect, state: &TuiState) {
     draw_phase_stepper(f, cols[0], state);
     draw_diagram(f, cols[1], state);
     draw_log(f, cols[2], state);
+}
+
+/// Minimum width at which the debug window renders beside the main body.
+/// Below this the window is skipped and the main body takes the full width.
+const DEBUG_MIN_WIDTH: u16 = 100;
+
+fn draw_debug_window(f: &mut Frame, area: Rect) {
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().dark_gray())
+        .title(" telegram debug ");
+    let inner = block.inner(area);
+    f.render_widget(block, area);
+
+    let lines = debug_log::snapshot();
+    if lines.is_empty() {
+        let msg = Line::from(Span::styled(
+            "  (waiting for Telegram events…)",
+            Style::default().dark_gray().italic(),
+        ));
+        f.render_widget(Paragraph::new(msg), inner);
+        return;
+    }
+
+    let visible = inner.height as usize;
+    let start = lines.len().saturating_sub(visible);
+    // Budget for the elapsed column (9), the level tag (2) and a gap (1).
+    let max_msg_chars = inner.width.saturating_sub(13) as usize;
+    let mut out: Vec<Line> = Vec::with_capacity(visible);
+    for line in &lines[start..] {
+        let (tag, style) = level_style(line.level);
+        let elapsed = format!("{:>5}", debug_log::format_elapsed(line.elapsed));
+        let msg = debug_log::truncate(&line.message, max_msg_chars);
+        out.push(Line::from(vec![
+            Span::styled(format!(" {elapsed} "), Style::default().dark_gray()),
+            Span::styled(tag, style),
+            Span::raw(" "),
+            Span::styled(msg, Style::default().white()),
+        ]));
+    }
+    f.render_widget(Paragraph::new(out), inner);
+}
+
+/// Level tag + color for a debug line.
+fn level_style(tag: &str) -> (&'static str, Style) {
+    match tag {
+        "D" => ("·", Style::default().dark_gray()),
+        "I" => ("i", Style::default().cyan()),
+        "W" => ("!", Style::default().yellow().bold()),
+        "E" => ("✗", Style::default().red().bold()),
+        _ => ("?", Style::default().white()),
+    }
 }
 
 fn draw_phase_stepper(f: &mut Frame, area: Rect, state: &TuiState) {
@@ -1049,18 +1214,18 @@ fn draw_footer(f: &mut Frame, area: Rect, state: &TuiState) {
         format!(" working on: {} ", phase_label(state.active_phase()))
     };
     let right = if state.renegotiating {
-        String::from(" q to quit ")
+        String::from(" [d] debug · [c] clear · q to quit ")
     } else if state.done {
-        String::from(" q to close ")
+        String::from(" [d] debug · [c] clear · q to close ")
     } else if state.ready {
-        String::from(" q to tear down ")
+        String::from(" [d] debug · [c] clear · q to tear down ")
     } else {
         // Offer the mode toggle only while a working Telegram channel exists
         // and the address exchange is not over.
         if state.telegram_available && state.peer_addr.is_none() {
-            String::from(" [t] toggle mode · q to abort ")
+            String::from(" [t] toggle mode · [d] debug · [c] clear · q to abort ")
         } else {
-            String::from(" q to abort ")
+            String::from(" [d] debug · [c] clear · q to abort ")
         }
     };
     let line = Line::from(vec![

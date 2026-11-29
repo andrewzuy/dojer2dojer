@@ -342,7 +342,7 @@ impl SetupForm {
 }
 
 /// The full UI state. `Clone` so the draw function can snapshot it cheaply.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct TuiState {
     pub phase_status: HashMap<Phase, PhaseStatus>,
     pub own_addr: Option<String>,
@@ -386,6 +386,39 @@ pub struct TuiState {
     pub renegotiating: bool,
     /// The most recent re-negotiation reason (shown in the footer).
     pub renegotiating_msg: Option<String>,
+    /// Whether the Telegram debug window (right column) is visible. Defaults
+    /// to `true`; toggled with the `d` key.
+    pub show_debug: bool,
+}
+
+impl Default for TuiState {
+    fn default() -> Self {
+        Self {
+            phase_status: HashMap::new(),
+            own_addr: None,
+            peer_addr: None,
+            peer_role: None,
+            fingerprint: None,
+            local_port: None,
+            target: None,
+            ready: false,
+            done: false,
+            error: false,
+            error_msg: None,
+            role_conflict: None,
+            setup_form: None,
+            logs: Vec::new(),
+            tick: 0,
+            exchange_mode: ExchangeMode::default(),
+            telegram_available: false,
+            prompt: None,
+            selected_role: None,
+            attempt: None,
+            renegotiating: false,
+            renegotiating_msg: None,
+            show_debug: true,
+        }
+    }
 }
 
 /// How many log lines to keep in memory.
