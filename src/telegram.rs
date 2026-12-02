@@ -26,6 +26,10 @@
 //!                         ; READY; legacy peers ignore it — its absence means
 //!                         ; "IP-derived fallback" on the other side)
 //! PTUN v1 <ip:port>       ; the public address (sent only after the READY handshake)
+//! PTUN BYE <secret>       ; "I am exiting gracefully" (sent once, at quit)
+//! PTUN RENEGOTIATE <secret>
+//!                         ; "I am re-establishing" (sent when entering the
+//!                         ; retry/backoff phase)
 //! ```
 //!
 //! **Readiness handshake (the `PTUN READY` line).** Each side announces
@@ -40,20 +44,21 @@
 //!
 //! **Stale-announcement handling.** Each side announces exactly once at the
 //! start of its exchange, so the *newest* `PTUN` line in the bot's update
-//! queue is the peer's most recent announcement — even if it was sent by an
-//! earlier run of the peer (a few minutes ago, while we were still starting
-//! up). We therefore never clear the queue; we track the highest `update_id`
-//! consumed and accept any peer line younger than [`MAX_ADDR_AGE_SECS`]. A
-//! line older than that (an announcement from before the NAT mapping we are
-//! about to punch through) is ignored, so a stale address can't silently
-//! break hole-punching.
+//! queue is the peer's most recent announcement. The watcher drops any stale
+//! line (older than [`MAX_ADDR_AGE_SECS`]) — a replayed announcement from the
+//! peer's previous run must never be accepted as a fresh address. A line old
+//! enough to belong to that stale run is ignored, so a stale address can't
+//! silently break hole-punching.
 //!
 //! **Loop prevention** (the docs warn bots must terminate predictably):
-//! - we only ever *send* our own address — never a reaction to an incoming
+//! - we only ever *send* our own lines — never a reaction to an incoming
 //!   bot message;
 //! - Telegram echoes our own sends back to us, so we ignore `PTUN` messages
 //!   whose sender is *our own* bot;
-//! - we never auto-reply to incoming bot messages.
+//! - we never auto-reply to incoming bot messages;
+//! - the watcher task owns the `getUpdates` cursor and the classification
+//!   stream — nothing outside it ever consumes updates (see
+//!   [`TelegramActor`](crate::telegram_actor::TelegramActor)).
 
 use std::net::SocketAddr;
 use std::time::Duration;
@@ -69,20 +74,33 @@ use crate::role::Role;
 const PAYLOAD_PREFIX: &str = "PTUN v1 ";
 
 /// Marker line for the "I'm up, come find me" readiness handshake that must
-/// complete before either side announces an address (see [`handshake`]).
+/// complete before either side announces an address (watched via
+/// [`TelegramEvent::PeerReady`](crate::telegram_actor::TelegramEvent::PeerReady)).
 const READY_PREFIX: &str = "PTUN READY ";
 
 /// Marker line for the role declaration (v1.1), sent right after READY.
 const ROLE_PREFIX: &str = "PTUN ROLE ";
 
+/// Marker line for the graceful-quit signal the peer sends before it exits:
+/// `PTUN BYE <secret>`. Lets the *other* side know the peer is going away
+/// (rather than discovering it only via a dropped connection or a READY
+/// timeout), and re-establish promptly when the peer comes back.
+const BYE_PREFIX: &str = "PTUN BYE ";
+
+/// Marker line for the re-negotiation signal sent when this side is about to
+/// enter its retry/backoff phase (tunnel dropped or a punch/QUIC failure):
+/// `PTUN RENEGOTIATE <secret>`. Lets the peer wake its own backoff and
+/// re-enter the attempt in the same window, instead of waiting out an
+/// independent jittered backoff.
+const RENEGOTIATE_PREFIX: &str = "PTUN RENEGOTIATE ";
 /// How long after the READY handshake we keep listening for a late `PTUN
 /// ROLE` line before concluding the peer is legacy (v1) and falling back to
 /// the IP-derived role.
-const ROLE_GRACE_SECS: u64 = 2;
+pub(crate) const ROLE_GRACE_SECS: u64 = 2;
 
-/// How long `handshake` waits for the peer bot's `PTUN READY` line before
+/// How long the handshake waits for the peer bot's `PTUN READY` line before
 /// giving up (falling back to the manual address prompt).
-const READY_TIMEOUT_SECS: u64 = 60;
+pub(crate) const READY_TIMEOUT_SECS: u64 = 60;
 
 /// A `PTUN READY` line older than this is ignored: it belongs to a previous
 /// run of the peer, and acting on it would let us STUN + punch toward a peer
@@ -94,7 +112,7 @@ const MAX_READY_AGE_SECS: i64 = 600;
 /// shorter window means the exchange loop wakes more often, so user aborts
 /// (Ctrl-C / `q` in the TUI) take effect within seconds instead of up to
 /// 30.
-const GET_UPDATES_TIMEOUT_SECS: u64 = 10;
+pub(crate) const GET_UPDATES_TIMEOUT_SECS: u64 = 10;
 
 /// A `PTUN` announcement older than this is ignored as stale: the NAT
 /// mapping it refers to is almost certainly gone, so acting on it would only
@@ -121,16 +139,40 @@ pub enum TelegramError {
     Request(String),
     #[error("Telegram API returned ok=false: {0}")]
     Api(String),
-    #[error("peer bot {peer_bot_id} did not announce its address within {timeout_secs}s")]
-    Timeout { peer_bot_id: i64, timeout_secs: u64 },
-    #[error("aborted by the user")]
-    Aborted,
+}
+
+/// A peer-originated signal line — distinct from the protocol lines
+/// (READY / ROLE / address) the harness consumes. Returned by
+/// [`Telegram::classify_signal`] for `PTUN BYE` / `PTUN RENEGOTIATE` /
+/// fresh `PTUN READY` lines; [`TelegramEvent`](crate::telegram_actor::TelegramEvent)
+/// maps it onto the supervisor's event stream.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SignalKind {
+    /// The peer is exiting gracefully (`PTUN BYE <secret>`).
+    Bye,
+    /// The peer is re-establishing (`PTUN RENEGOTIATE <secret>`).
+    Renegotiate,
+    /// The peer is back up (fresh `PTUN READY <secret>`).
+    PeerUp,
+}
+
+/// Current Unix time in seconds — the classifiers compare message `date`
+/// against it.
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// Handle for the bot-to-bot signaling exchange.
 ///
-/// Stateful: `own_bot_id` is resolved once at construction and `seen` tracks
-/// the highest `update_id` consumed, so re-polling never replays messages.
+/// **One instance, one owner:** the `TelegramActor`'s watcher task owns this
+/// struct and is the only consumer of the `getUpdates` stream (cursor,
+/// pending classification, and all I/O). The struct itself is a plain,
+/// synchronous-ish value: the sends it exposes are fire-and-forget HTTP calls
+/// with no cursor state, and the reads go through [`fetch_updates`](Self::fetch_updates)
+/// with an explicit offset.
 pub struct Telegram {
     client: reqwest::Client,
     token: String,
@@ -139,8 +181,6 @@ pub struct Telegram {
     /// Our own bot's numeric id (from `getMe`), so incoming echoes of our own
     /// sends can be recognized and ignored.
     own_bot_id: Option<i64>,
-    /// Next `getUpdates` offset: one past the highest `update_id` seen.
-    seen: i64,
 }
 
 impl Telegram {
@@ -164,18 +204,23 @@ impl Telegram {
             token,
             peer_bot_id: cfg.peer_bot_id,
             own_bot_id: None,
-            seen: 0,
         };
-        let own_bot_id = tg.own_bot_id().await?;
+        let own_bot_id = tg.fetch_own_bot_id().await?;
         Ok(Self {
             own_bot_id: Some(own_bot_id),
             ..tg
         })
     }
 
-    /// Our own bot's numeric id (from `getMe`), so incoming echoes of our
-    /// own sends can be recognized and ignored.
-    async fn own_bot_id(&self) -> anyhow::Result<i64> {
+    /// Our own bot's numeric id (resolved once at construction).
+    /// Callers that ran [`init`](Self::init) can rely on this being `Some`.
+    pub fn own_bot_id(&self) -> Option<i64> {
+        self.own_bot_id
+    }
+
+    /// Resolve our own bot's numeric id (`getMe`). Kept as an async method so
+    /// `init` can reuse it without a network round-trip on every call.
+    async fn fetch_own_bot_id(&self) -> anyhow::Result<i64> {
         // `getMe`'s result is a bare object, so parse it straight rather than
         // through the typed envelope (avoids a `Default` requirement).
         let base = api_base();
@@ -214,13 +259,30 @@ impl Telegram {
         Ok(())
     }
 
+    /// Send our `PTUN READY <secret>` line — the readiness handshake.
+    ///
+    /// Sent at startup, before STUN. The peer's own READY (and optional ROLE
+    /// line) is observed by the watcher and surfaced as
+    /// [`TelegramEvent::PeerReady`](crate::telegram_actor::TelegramEvent::PeerReady)
+    /// / `PeerRole`.
+    pub async fn send_ready(&self, secret: &str) -> anyhow::Result<()> {
+        let text = format!("{READY_PREFIX}{}", secret.trim());
+        let chat_id = self.peer_bot_id.to_string();
+        let fields: [(&str, &str); 2] = [("chat_id", &chat_id), ("text", &text)];
+        self.call_with::<serde_json::Value>("sendMessage", &fields)
+            .await
+            .context("sending our PTUN READY line to the peer bot")?;
+        info!(peer_bot_id = self.peer_bot_id, "sent PTUN READY");
+        Ok(())
+    }
+
     /// Announce our address to the peer bot.
     ///
-    /// Send this *after* [`handshake`](Self::handshake) succeeded — i.e. once
-    /// we know the peer is up. The protocol is: each side sends its own
+    /// Send this *after* the readiness handshake succeeded — i.e. once we
+    /// know the peer is up. The protocol is: each side sends its own
     /// `PTUN v1 <addr>` line to the peer bot; each side waits for the peer's
-    /// line via [`wait_peer_addr`](Self::wait_peer_addr).
-    pub async fn send_own_addr(&self, own_addr: SocketAddr) -> anyhow::Result<()> {
+    /// line as a [`TelegramEvent::PeerAddress`](crate::telegram_actor::TelegramEvent::PeerAddress).
+    pub async fn send_announce(&self, own_addr: SocketAddr) -> anyhow::Result<()> {
         let text = format!("{PAYLOAD_PREFIX}{own_addr}");
         let chat_id = self.peer_bot_id.to_string();
         let fields: [(&str, &str); 2] = [("chat_id", &chat_id), ("text", &text)];
@@ -238,299 +300,142 @@ impl Telegram {
         Ok(())
     }
 
-    /// Wait for the peer's address: long-poll `getUpdates` and accept the
-    /// peer bot's `PTUN` line, provided it is fresh (younger than
-    /// [`MAX_ADDR_AGE_SECS`]) and not an echo of our own send.
+    /// Send our `PTUN BYE <secret>` line (graceful quit).
     ///
-    /// Call this *after* [`handshake`](Self::handshake): the READY exchange
-    /// guarantees the peer is up before either side spends time on STUN and
-    /// address announcements, so a `PTUN v1` line we receive here is from a
-    /// live peer (staleness is still enforced by `date`).
-    ///
-    /// Resolves with the peer's public address, [`TelegramError::Timeout`] after
-    /// `cfg.timeout_secs`, or [`TelegramError::Aborted`] as soon as
-    /// `is_aborted()` returns true (checked before and after every poll, so a
-    /// user abort lands within one short poll window).
-    ///
-    /// The queue is *not* cleared on entry: the newest peer line already in
-    /// the queue may be exactly the one we want (the peer started first and
-    /// has been waiting for us). Staleness is decided by the message `date`,
-    /// not by when this process started.
-    pub async fn wait_peer_addr(
-        &mut self,
-        cfg: &TelegramConfig,
-        is_aborted: impl Fn() -> bool + Send,
-    ) -> Result<SocketAddr, TelegramError> {
-        let own_id = self.own_bot_id.ok_or_else(|| {
-            TelegramError::Request("Telegram::init must be called before waiting".into())
-        })?;
-
-        let timeout = Duration::from_secs(cfg.timeout_secs);
-        let deadline = tokio::time::Instant::now() + timeout;
-        info!(
-            peer_bot_id = self.peer_bot_id,
-            timeout_secs = cfg.timeout_secs,
-            "waiting for the peer bot's address (q / Esc / Ctrl-C to cancel)"
-        );
-
-        loop {
-            if is_aborted() {
-                return Err(TelegramError::Aborted);
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(TelegramError::Timeout {
-                    peer_bot_id: self.peer_bot_id,
-                    timeout_secs: cfg.timeout_secs,
-                });
-            }
-            // Never long-poll past the overall deadline.
-            let poll = remaining.min(Duration::from_secs(GET_UPDATES_TIMEOUT_SECS));
-
-            let res = tokio::time::timeout(
-                poll + Duration::from_secs(15), // client-side guard vs. a stuck read
-                self.fetch_updates(GET_UPDATES_TIMEOUT_SECS),
-            )
-            .await;
-
-            let updates = match res {
-                Ok(Ok(updates)) => updates,
-                Ok(Err(e)) => {
-                    warn!(error = %e, "getUpdates failed; retrying");
-                    continue;
-                }
-                Err(_) => {
-                    warn!("getUpdates hung past its guard; retrying");
-                    continue;
-                }
-            };
-
-            for msg in updates {
-                // Track the highest update id we've seen so the next poll
-                // starts strictly after it — no re-delivery.
-                if msg.update_id + 1 > self.seen {
-                    self.seen = msg.update_id + 1;
-                }
-                if let Some(addr) = self.classify(&msg, own_id) {
-                    info!(%addr, "received the peer's address via Telegram");
-                    return Ok(addr);
-                }
-            }
-        }
-    }
-
-    /// Send our `PTUN READY <secret>` line to the peer bot and wait for the
-    /// peer bot's own `PTUN READY <secret>` line.
-    ///
-    /// This is the first step of the address exchange: it proves the peer's
-    /// process (and its bot) is up and *listening*, before either side calls
-    /// STUN or announces an address. Both sides run this at startup, so the
-    /// two READY messages cross in flight and each side proceeds as soon as
-    /// it has seen the other's.
-    ///
-    /// The secret must match `[telegram].secret` on both machines: a READY
-    /// line with a different (or missing) secret is ignored, and a READY line
-    /// older than [`MAX_READY_AGE_SECS`] is ignored as stale. Own-bot echoes
-    /// are ignored like everywhere else (loop prevention — we never auto-
-    /// reply to incoming bot messages).
-    ///
-    /// Resolves once the peer's READY line is seen, [`TelegramError::Timeout`]
-    /// after [`READY_TIMEOUT_SECS`], or [`TelegramError::Aborted`] as soon as
-    /// `is_aborted()` returns true (checked before and after every poll).
-    pub async fn handshake(
-        &mut self,
-        cfg: &TelegramConfig,
-        is_aborted: impl Fn() -> bool + Send,
-    ) -> anyhow::Result<()> {
-        self.handshake_with_role(cfg, None, is_aborted)
-            .await
-            .map(|_| ())
-    }
-
-    /// The readiness handshake *plus* role declaration exchange (v1.1).
-    ///
-    /// Sends `PTUN READY <secret>`; if `our_role` is `Some`, immediately
-    /// follows it with `PTUN ROLE <client|server>` (a legacy peer ignores the
-    /// unknown line). Then waits for the peer's READY line — required, so a
-    /// timeout is an error — capturing any `PTUN ROLE` line from the peer.
-    /// If the peer's role has not arrived by the time READY does, a short
-    /// grace window ([`ROLE_GRACE_SECS`]) keeps listening for a late ROLE
-    /// line before concluding the peer is legacy.
-    ///
-    /// Returns the peer's declared role, or `None` when the peer is legacy
-    /// (no ROLE line within the grace) or when we did not declare one
-    /// ourselves.
-    pub async fn handshake_with_role(
-        &mut self,
-        cfg: &TelegramConfig,
-        our_role: Option<Role>,
-        is_aborted: impl Fn() -> bool + Send,
-    ) -> anyhow::Result<Option<Role>> {
-        let secret = cfg
-            .secret
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or_default()
-            .to_string();
-        anyhow::ensure!(
-            !secret.is_empty(),
-            "config: `[telegram].secret` is required for the bot-to-bot readiness handshake"
-        );
-
-        let own_id = self.own_bot_id.ok_or_else(|| {
-            TelegramError::Request("Telegram::init must be called before the handshake".into())
-        })?;
-
-        let text = format!("{READY_PREFIX}{secret}");
+    /// Fire-and-forget: the caller must never block a quit path on a slow
+    /// network, so failures here are logged, never propagated.
+    pub async fn send_bye(&self, secret: &str) -> anyhow::Result<()> {
+        let text = format!("{BYE_PREFIX}{}", secret.trim());
         let chat_id = self.peer_bot_id.to_string();
         let fields: [(&str, &str); 2] = [("chat_id", &chat_id), ("text", &text)];
         self.call_with::<serde_json::Value>("sendMessage", &fields)
             .await
-            .with_context(|| {
-                format!(
-                    "sending our PTUN READY line to peer bot {} — is Bot-to-Bot Communication \
-                     Mode enabled for BOTH bots in @BotFather? Is `[telegram].peer_bot_id` \
-                     the peer bot's numeric id?",
-                    self.peer_bot_id
-                )
-            })?;
-        if let Some(role) = our_role {
-            self.send_role(role).await?;
-        }
-        info!(
-            peer_bot_id = self.peer_bot_id,
-            ?our_role,
-            "sent PTUN READY (+ role); waiting for the peer bot to confirm it is up (q / Esc / Ctrl-C to cancel)"
-        );
-
-        // Wait for the peer's READY (required); capture any peer ROLE line
-        // that arrives in flight (it may beat the READY line to us).
-        let mut early_role: Option<Role> = None;
-        let mut ready = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(READY_TIMEOUT_SECS);
-        while !ready && !is_aborted() {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(anyhow::Error::from(TelegramError::Timeout {
-                    peer_bot_id: self.peer_bot_id,
-                    timeout_secs: READY_TIMEOUT_SECS,
-                }));
-            }
-            // Never long-poll past the overall deadline.
-            let poll = remaining.min(Duration::from_secs(GET_UPDATES_TIMEOUT_SECS));
-
-            let res = tokio::time::timeout(
-                poll + Duration::from_secs(15), // client-side guard vs. a stuck read
-                self.fetch_updates(GET_UPDATES_TIMEOUT_SECS),
-            )
-            .await;
-
-            let updates = match res {
-                Ok(Ok(updates)) => updates,
-                Ok(Err(e)) => {
-                    warn!(error = %e, "getUpdates failed during handshake; retrying");
-                    continue;
-                }
-                Err(_) => {
-                    warn!("getUpdates hung past its guard during handshake; retrying");
-                    continue;
-                }
-            };
-
-            for msg in updates {
-                // Track the highest update id we've seen so the next poll
-                // starts strictly after it — no re-delivery. (The same
-                // `Telegram` instance is the long-lived channel: it is
-                // reused across supervisor attempts, and `wait_peer_addr`
-                // picks up right where this loop left off.)
-                if msg.update_id + 1 > self.seen {
-                    self.seen = msg.update_id + 1;
-                }
-                if early_role.is_none() {
-                    early_role = self.classify_role(&msg, own_id);
-                }
-                if self.classify_ready(&msg, own_id, &secret) {
-                    ready = true;
-                    break;
-                }
-            }
-        }
-        if is_aborted() {
-            return Err(anyhow::Error::from(TelegramError::Aborted));
-        }
-        info!("peer bot confirmed it is up — the readiness handshake is complete");
-
-        // Role grace: only meaningful when we declared a role ourselves.
-        let peer_role = match early_role {
-            Some(r) => Some(r),
-            None if our_role.is_some() => self.wait_role_grace(own_id, is_aborted).await?,
-            None => None,
-        };
-        match peer_role {
-            Some(r) => info!(?r, "peer role declared"),
-            None if our_role.is_some() => debug!(
-                "no PTUN ROLE from peer within {ROLE_GRACE_SECS}s — legacy peer? IP-derived fallback applies"
-            ),
-            None => {}
-        }
-        Ok(peer_role)
+            .context("sending our PTUN BYE line to the peer bot")?;
+        info!(peer_bot_id = self.peer_bot_id, "sent PTUN BYE (graceful quit)");
+        Ok(())
     }
 
-    /// After READY completed, keep listening for up to [`ROLE_GRACE_SECS`] for
-    /// a late `PTUN ROLE` line. Returns `None` for legacy peers or when the
-    /// grace expires; [`TelegramError::Aborted`] if the user cancels.
-    async fn wait_role_grace(
-        &mut self,
+    /// Send our `PTUN RENEGOTIATE <secret>` line (about to re-establish).
+    ///
+    /// Fire-and-forget like [`send_bye`](Self::send_bye): both sides
+    /// independently backoff between attempts, and this line is how we ask
+    /// the peer to wake its own backoff and re-enter the attempt in the same
+    /// window. Errors are logged, never propagated — the retry loop must not
+    /// fail because the signal could not be delivered.
+    pub async fn send_renegotiate(&self, secret: &str) -> anyhow::Result<()> {
+        let text = format!("{RENEGOTIATE_PREFIX}{}", secret.trim());
+        let chat_id = self.peer_bot_id.to_string();
+        let fields: [(&str, &str); 2] = [("chat_id", &chat_id), ("text", &text)];
+        self.call_with::<serde_json::Value>("sendMessage", &fields)
+            .await
+            .context("sending our PTUN RENEGOTIATE line to the peer bot")?;
+        info!(peer_bot_id = self.peer_bot_id, "sent PTUN RENEGOTIATE");
+        Ok(())
+    }
+
+    /// Classify one incoming message as a [`TelegramEvent`] — the event the
+    /// watcher emits. Fresh, secret-matching lines:
+    ///
+    /// - `PTUN BYE` / `PTUN RENEGOTIATE` → `PeerBye` / `PeerRenegotiate`
+    /// - `PTUN READY` → `PeerReady` (the peer is back up)
+    /// - `PTUN ROLE` → `PeerRole` (the peer declared its role — v1.1)
+    /// - `PTUN v1 <addr>` → `PeerAddress` (a fresh, well-formed announcement)
+    ///
+    /// Own echoes, non-bot senders, unexpected senders and stale lines are
+    /// ignored, exactly like the existing classify_* checks. Returns `None`
+    /// for protocol lines and garbage.
+    pub(crate) fn classify_event(
+        &self,
+        msg: &UpdateMessage,
         own_id: i64,
-        is_aborted: impl Fn() -> bool + Send,
-    ) -> anyhow::Result<Option<Role>> {
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(ROLE_GRACE_SECS);
-        loop {
-            if is_aborted() {
-                return Err(anyhow::Error::from(TelegramError::Aborted));
-            }
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Ok(None);
-            }
-            // Short server-side long-poll so the grace stays tight (a full
-            // 10 s poll would overshoot a 2 s window badly).
-            let poll = remaining.min(Duration::from_secs(ROLE_GRACE_SECS));
-
-            let res = tokio::time::timeout(
-                poll + Duration::from_secs(15), // client-side guard vs. a stuck read
-                self.fetch_updates(ROLE_GRACE_SECS),
-            )
-            .await;
-
-            let updates = match res {
-                Ok(Ok(updates)) => updates,
-                Ok(Err(e)) => {
-                    warn!(error = %e, "getUpdates failed during role grace; retrying");
-                    continue;
-                }
-                Err(_) => {
-                    warn!("getUpdates hung past its guard during role grace; retrying");
-                    continue;
-                }
-            };
-
-            for msg in updates {
-                if msg.update_id + 1 > self.seen {
-                    self.seen = msg.update_id + 1;
-                }
-                if let Some(role) = self.classify_role(&msg, own_id) {
-                    return Ok(Some(role));
-                }
-            }
+        secret: &str,
+    ) -> Option<crate::telegram_actor::TelegramEvent> {
+        let text = msg.message.text.as_deref()?;
+        let trimmed = text.trim();
+        if trimmed.starts_with(BYE_PREFIX) || trimmed.starts_with(RENEGOTIATE_PREFIX) {
+            let sig = self.classify_signal(msg, own_id, secret)?;
+            return Some(match sig {
+                SignalKind::Bye => crate::telegram_actor::TelegramEvent::PeerBye,
+                SignalKind::Renegotiate => crate::telegram_actor::TelegramEvent::PeerRenegotiate,
+                SignalKind::PeerUp => crate::telegram_actor::TelegramEvent::PeerReady,
+            });
         }
+        if trimmed.starts_with(READY_PREFIX) {
+            return self
+                .classify_ready(msg, own_id, secret)
+                .then_some(crate::telegram_actor::TelegramEvent::PeerReady);
+        }
+        if trimmed.starts_with(ROLE_PREFIX) {
+            return self
+                .classify_role(msg, own_id)
+                .map(crate::telegram_actor::TelegramEvent::PeerRole);
+        }
+        if trimmed.starts_with(PAYLOAD_PREFIX) {
+            return self
+                .classify(msg, own_id)
+                .map(crate::telegram_actor::TelegramEvent::PeerAddress);
+        }
+        None
     }
 
-    /// If this message is a *fresh* `PTUN ROLE <client|server>` line from the
-    /// peer bot, return the declared role. Own-bot echoes, other senders,
-    /// non-bots, malformed tokens and stale lines are ignored (same loop-
-    /// prevention and staleness policy as the READY and address lines).
+    /// Classify one incoming BYE / RENEGOTIATE / stale-READY line as a peer
+    /// signal. Own echoes, non-bot senders, unexpected senders and stale
+    /// lines are ignored. Returns `None` for anything else.
+    fn classify_signal(
+        &self,
+        msg: &UpdateMessage,
+        own_id: i64,
+        secret: &str,
+    ) -> Option<SignalKind> {
+        let text = msg.message.text.as_deref()?;
+        let trimmed = text.trim();
+        let is_bye = trimmed.starts_with(BYE_PREFIX);
+        let is_renegotiate = trimmed.starts_with(RENEGOTIATE_PREFIX);
+        let is_ready = trimmed.starts_with(READY_PREFIX);
+        let signal = if is_bye || is_renegotiate {
+            let (prefix, kind) = if is_bye {
+                (BYE_PREFIX, SignalKind::Bye)
+            } else {
+                (RENEGOTIATE_PREFIX, SignalKind::Renegotiate)
+            };
+            let body = trimmed.strip_prefix(prefix)?;
+            if body.trim() != secret {
+                warn!("ignoring PTUN line with a mismatched secret");
+                return None;
+            }
+            kind
+        } else if is_ready {
+            let body = trimmed.strip_prefix(READY_PREFIX)?;
+            if body.trim() != secret {
+                return None;
+            }
+            SignalKind::PeerUp
+        } else {
+            return None;
+        };
+        // Sender + staleness checks, identical to the other classifiers.
+        let from_id = msg.message.from.as_ref().map(|f| f.id)?;
+        let chat_from = msg.message.from.as_ref().unwrap();
+        if from_id == own_id {
+            return None; // own echo
+        }
+        if !chat_from.is_bot {
+            return None; // non-bot sender (e.g. a human in the chat)
+        }
+        if from_id != self.peer_bot_id {
+            warn!("ignoring PTUN signal line from unexpected sender {from_id}");
+            return None;
+        }
+        if msg.message.date > 0 {
+            let age = now_secs() - msg.message.date;
+            if age > MAX_READY_AGE_SECS {
+                warn!("ignoring stale PTUN signal line (older than {MAX_READY_AGE_SECS}s)");
+                return None;
+            }
+        }
+        Some(signal)
+    }
+
     fn classify_role(&self, msg: &UpdateMessage, own_id: i64) -> Option<Role> {
         let text = msg.message.text.as_deref()?;
         let body = text.trim().strip_prefix(ROLE_PREFIX)?;
@@ -550,11 +455,7 @@ impl Telegram {
         // declaration for *this* run. A missing date (0, synthetic test
         // messages) is accepted, like everywhere else.
         if msg.message.date > 0 {
-            let age = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64
-                - msg.message.date;
+            let age = now_secs() - msg.message.date;
             if age > MAX_READY_AGE_SECS {
                 warn!(
                     age_secs = age,
@@ -600,11 +501,7 @@ impl Telegram {
         // process that is actually listening started) is not proof of
         // readiness. A missing date (0, synthetic test messages) is accepted.
         if msg.message.date > 0 {
-            let age = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64
-                - msg.message.date;
+            let age = now_secs() - msg.message.date;
             if age > MAX_READY_AGE_SECS {
                 warn!(
                     age_secs = age,
@@ -642,11 +539,7 @@ impl Telegram {
         // (Telegram server time); a missing date (0) is treated as "unknown"
         // and accepted rather than deadlocking the exchange.
         if msg.message.date > 0 {
-            let age = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs() as i64
-                - msg.message.date;
+            let age = now_secs() - msg.message.date;
             if age > MAX_ADDR_AGE_SECS {
                 warn!(
                     age_secs = age,
@@ -664,9 +557,16 @@ impl Telegram {
         }
     }
 
-    async fn fetch_updates(&self, timeout_secs: u64) -> Result<Vec<UpdateMessage>, TelegramError> {
+    /// Long-poll `getUpdates` with an explicit offset (one past the highest
+    /// `update_id` consumed). Pure I/O — the watcher task owns the offset
+    /// and every [`Self::classify_event`] call.
+    pub(crate) async fn fetch_updates(
+        &self,
+        offset: i64,
+        timeout_secs: u64,
+    ) -> Result<Vec<UpdateMessage>, TelegramError> {
         let timeout = timeout_secs.to_string();
-        let offset_s = self.seen.to_string();
+        let offset_s = offset.to_string();
         // `result` of `getUpdates` is the array itself, so `T` is the vec.
         let updates = self
             .call_with::<Vec<UpdateMessage>>(
@@ -676,7 +576,7 @@ impl Telegram {
             .await?;
         debug!(
             count = updates.len(),
-            offset = self.seen,
+            offset,
             "getUpdates returned updates"
         );
         Ok(updates)
@@ -732,16 +632,16 @@ impl Telegram {
 
 /// One entry of `getUpdates` that carries a private message. We ignore every
 /// field we don't need; unknown top-level update types are dropped by serde.
-#[derive(Debug, Deserialize)]
-struct UpdateMessage {
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct UpdateMessage {
     #[serde(default)]
-    update_id: i64,
+    pub(crate) update_id: i64,
     #[serde(default)]
     message: Message,
 }
 
-#[derive(Debug, Default, Deserialize)]
-struct Message {
+#[derive(Debug, Default, Clone, Deserialize)]
+pub(crate) struct Message {
     #[serde(default)]
     from: Option<ChatUser>,
     #[serde(default)]
@@ -752,8 +652,8 @@ struct Message {
     date: i64,
 }
 
-#[derive(Debug, Deserialize)]
-struct ChatUser {
+#[derive(Debug, Clone, Deserialize)]
+pub(crate) struct ChatUser {
     id: i64,
     #[serde(default)]
     is_bot: bool,
@@ -786,7 +686,6 @@ mod tests {
             token: "test-token".into(),
             peer_bot_id,
             own_bot_id: Some(1001),
-            seen: 0,
         }
     }
 
@@ -1082,5 +981,110 @@ mod tests {
             .as_secs() as i64;
         let m = msg_at(9001, true, "PTUN ROLE client", now - 3600);
         assert_eq!(tg.classify_role(&m, 1001), None);
+    }
+
+    #[test]
+    fn bye_and_renegotiate_are_well_formed() {
+        assert_eq!(format!("{BYE_PREFIX}secret"), "PTUN BYE secret");
+        assert_eq!(
+            format!("{RENEGOTIATE_PREFIX}secret"),
+            "PTUN RENEGOTIATE secret"
+        );
+    }
+
+    #[test]
+    fn classify_signal_accepts_fresh_bye_and_renegotiate() {
+        let tg = tg_for_test(9001);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let m = msg_at(9001, true, "PTUN BYE shared-secret", now - 5);
+        assert_eq!(
+            tg.classify_signal(&m, 1001, "shared-secret"),
+            Some(SignalKind::Bye)
+        );
+        let m = msg_at(9001, true, "PTUN RENEGOTIATE shared-secret", now - 5);
+        assert_eq!(
+            tg.classify_signal(&m, 1001, "shared-secret"),
+            Some(SignalKind::Renegotiate)
+        );
+    }
+
+    #[test]
+    fn classify_signal_accepts_fresh_ready_as_peer_up() {
+        let tg = tg_for_test(9001);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let m = msg_at(9001, true, "PTUN READY shared-secret", now - 5);
+        assert_eq!(
+            tg.classify_signal(&m, 1001, "shared-secret"),
+            Some(SignalKind::PeerUp)
+        );
+        // Dateless (synthetic) line is accepted, like the other classifications.
+        let m = msg(9001, true, "PTUN READY shared-secret");
+        assert_eq!(
+            tg.classify_signal(&m, 1001, "shared-secret"),
+            Some(SignalKind::PeerUp)
+        );
+    }
+
+    #[test]
+    fn classify_signal_ignores_own_echo_unexpected_sender_and_non_bot() {
+        let tg = tg_for_test(9001);
+        assert_eq!(
+            tg.classify_signal(&msg(1001, true, "PTUN BYE shared-secret"), 1001, "shared-secret"),
+            None
+        );
+        assert_eq!(
+            tg.classify_signal(&msg(7777, true, "PTUN BYE shared-secret"), 1001, "shared-secret"),
+            None
+        );
+        assert_eq!(
+            tg.classify_signal(&msg(9001, false, "PTUN BYE shared-secret"), 1001, "shared-secret"),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_signal_rejects_mismatched_or_missing_secret() {
+        let tg = tg_for_test(9001);
+        assert_eq!(
+            tg.classify_signal(&msg(9001, true, "PTUN BYE wrong-secret"), 1001, "shared-secret"),
+            None
+        );
+        assert_eq!(
+            tg.classify_signal(&msg(9001, true, "PTUN RENEGOTIATE wrong-secret"), 1001, "shared-secret"),
+            None
+        );
+        assert_eq!(
+            tg.classify_signal(&msg(9001, true, "PTUN READY wrong-secret"), 1001, "shared-secret"),
+            None
+        );
+        assert_eq!(
+            tg.classify_signal(&msg(9001, true, "PTUN BYE"), 1001, "shared-secret"),
+            None
+        );
+    }
+
+    #[test]
+    fn classify_signal_rejects_stale_and_garbage_lines() {
+        let tg = tg_for_test(9001);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let stale = msg_at(9001, true, "PTUN BYE shared-secret", now - 3600);
+        assert_eq!(tg.classify_signal(&stale, 1001, "shared-secret"), None);
+        assert_eq!(
+            tg.classify_signal(&msg(9001, true, "PTUN BYE trailing junk ok"), 1001, "shared-secret"),
+            None // body is not exactly the secret
+        );
+        assert_eq!(
+            tg.classify_signal(&msg(9001, true, "PTUN v1 1.2.3.4:5"), 1001, "shared-secret"),
+            None
+        );
     }
 }

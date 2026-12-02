@@ -11,11 +11,17 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use p2p_tunnel_lib::config::TelegramConfig;
-use p2p_tunnel_lib::telegram::Telegram;
+use p2p_tunnel_lib::telegram_actor::{TelegramActor, TelegramEvent, WaitError};
+
+/// The env var PTUN_TELEGRAM_API_BASE is process-global, so every test in
+/// this file serializes on the lock before spawning its mock and setting it —
+/// otherwise parallel tests clobber each other's port.
+static ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn telegram_exchange_against_mock_bot_api() {
     // Find python3; skip if absent (CI runners all have it, but be polite).
+    let _guard = ENV_LOCK.lock().await;
     let python = match which_python() {
         Some(p) => p,
         None => {
@@ -59,19 +65,28 @@ async fn telegram_exchange_against_mock_bot_api() {
         timeout_secs: 15,
         secret: Some("test-secret".into()),
     };
-    let mut tg = Telegram::init(&cfg).await.expect("build client");
+    let mut actor = TelegramActor::start(&cfg).await.expect("start watcher");
 
-    // The exchange (send our addr → poll) is `send_own_addr` +
-    // `wait_peer_addr`. The mock keeps a stale PTUN line in the queue;
-    // the client must skip it via its `update_id` offset and reject it as
+    // The exchange (send our addr → poll) is `send_announce` +
+    // `await_event`. The mock keeps a stale PTUN line in the queue; the
+    // client must skip it via its `update_id` offset and reject it as
     // stale by `date`, accepting only the peer's *fresh* address, which
     // the mock posts once it sees our send.
     let own: SocketAddr = "198.51.100.9:4433".parse().unwrap();
     let result = tokio::time::timeout(Duration::from_secs(10), async {
-        tg.send_own_addr(own).await?;
-        tg.wait_peer_addr(&cfg, || false)
-            .await
-            .map_err(|e| anyhow::anyhow!("{e}"))
+        actor.send_announce(own).await?;
+        let mut got = None;
+        // Loop until the peer's fresh address arrives (skipping the echo
+        // and any stale line the watcher surfaces).
+        while got.is_none() {
+            match actor.await_event(Some(std::time::Instant::now() + Duration::from_secs(5)), || false).await {
+                Ok(TelegramEvent::PeerAddress(addr)) => got = Some(addr),
+                Ok(_) => continue,
+                Err(WaitError::Timeout) => return Err(anyhow::anyhow!("timed out waiting for the peer address")),
+                Err(e) => return Err(anyhow::anyhow!("await_event failed: {e:?}")),
+            }
+        }
+        Ok(got.unwrap())
     })
     .await;
 
@@ -90,6 +105,103 @@ async fn telegram_exchange_against_mock_bot_api() {
         }
     };
     assert_eq!(got, "203.0.113.7:48000".parse::<SocketAddr>().unwrap());
+    drop(actor);
+}
+
+/// Spawn the mock bot API in signal mode and verify that a fresh signal line
+/// interrupts `wait_signal` with the right signal: BYE and RENEGOTIATE lines
+/// are returned directly, a fresh READY line is returned as PeerUp.
+/// The peer's foreground lines (READY / ROLE / address) are buffered, not
+/// swallowed — they are for the foreground polls to consume.
+async fn wait_signal_against_mock(signal: &str) -> Result<TelegramEvent, String> {
+    let _guard = ENV_LOCK.lock().await;
+    let python = match which_python() {
+        Some(p) => p,
+        None => return Err("skip: python3 not found".into()),
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().unwrap().port();
+    drop(listener);
+
+    let mut mock = std::process::Command::new(&python)
+        .arg("tests/telegram/mock_bot_api.py")
+        .arg(port.to_string())
+        .env("MOCK_SIGNAL", signal)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn mock bot api");
+
+    let mut mock_out = mock.stdout.take().expect("mock stdout");
+    let mock_out_handle = std::thread::spawn(move || {
+        let mut buf = String::new();
+        use std::io::Read;
+        let _ = mock_out.read_to_string(&mut buf);
+        buf
+    });
+
+    wait_for_port(port).await;
+
+    // SAFETY: same as the exchange test — single-threaded set before any
+    // concurrent reader; the lib's `api_base()` only reads it at call time.
+    unsafe { std::env::set_var("PTUN_TELEGRAM_API_BASE", format!("http://127.0.0.1:{port}")) };
+
+    let cfg = TelegramConfig {
+        token: "test:token".into(),
+        peer_bot_id: 9001,
+        timeout_secs: 10,
+        secret: Some("test-secret".into()),
+    };
+    let mut actor = TelegramActor::start(&cfg).await.expect("start watcher");
+    let result = tokio::time::timeout(
+        Duration::from_secs(10),
+        actor.await_event(Some(std::time::Instant::now() + Duration::from_secs(8)), || false),
+    )
+    .await;
+
+    let _ = mock.kill();
+    let _ = mock.wait();
+    let mock_log = mock_out_handle.join().unwrap_or_default();
+
+    match result {
+        Ok(Ok(event)) => Ok(event),
+        Ok(Err(e)) => {
+            eprintln!("--- mock log ---\n{mock_log}\n--- end mock log ---");
+            Err(format!("await_event failed: {e:?}"))
+        }
+        Err(_) => {
+            eprintln!("--- mock log ---\n{mock_log}\n--- end mock log ---");
+            Err("await_event hung".into())
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_signal_returns_peer_bye_against_mock_bot_api() {
+    match wait_signal_against_mock("BYE").await {
+        Ok(sig) => assert!(matches!(sig, TelegramEvent::PeerBye), "got {sig:?}"),
+        Err(e) if e.starts_with("skip:") => { eprintln!("{e}"); }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_signal_returns_peer_renegotiate_against_mock_bot_api() {
+    match wait_signal_against_mock("RENEGOTIATE").await {
+        Ok(sig) => assert!(matches!(sig, TelegramEvent::PeerRenegotiate), "got {sig:?}"),
+        Err(e) if e.starts_with("skip:") => { eprintln!("{e}"); }
+        Err(e) => panic!("{e}"),
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn wait_signal_returns_peer_up_against_mock_bot_api() {
+    match wait_signal_against_mock("READY").await {
+        Ok(sig) => assert!(matches!(sig, TelegramEvent::PeerReady), "got {sig:?}"),
+        Err(e) if e.starts_with("skip:") => { eprintln!("{e}"); }
+        Err(e) => panic!("{e}"),
+    }
 }
 
 fn which_python() -> Option<String> {

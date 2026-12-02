@@ -10,11 +10,23 @@ Run: python3 tests/telegram/mock_bot_api.py <port>
 """
 import http.server
 import json
+import os
 import sys
 import threading
 import time
+import urllib.parse
 
 NOW = int(time.time())
+
+# Optional signal mode: when MOCK_SIGNAL is "BYE", "RENEGOTIATE" or "READY",
+# every getUpdates response also carries a fresh signal line from the peer
+# bot — simulating the peer going away / re-establishing / coming back.
+MOCK_SIGNAL = os.environ.get("MOCK_SIGNAL", "").strip().upper()
+SIGNAL_PREFIX = {
+    "BYE": "PTUN BYE ",
+    "RENEGOTIATE": "PTUN RENEGOTIATE ",
+    "READY": "PTUN READY ",
+}.get(MOCK_SIGNAL)
 
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 8931
 OWN_ID = 1001          # this bot's id (echo sender)
@@ -62,12 +74,24 @@ ECHO = {
 # update_id > the offset it passes.
 QUEUE = STALE + [FRESH, ECHO]
 
-state = {"peer_started": False}
+state = {"peer_started": False, "peer_ready": False, "next_ready_uid": 200}
 
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
+
+    @staticmethod
+    def _ready_line(update_id):
+        return {
+            "update_id": update_id, "message": {
+                "message_id": 4,
+                "from": {"id": PEER_ID, "is_bot": True, "username": "peer_bot"},
+                "chat": {"id": OWN_ID, "type": "private"},
+                "date": int(time.time()),
+                "text": "PTUN READY test-secret",
+            }
+        }
 
     def _send(self, obj):
         body = json.dumps(obj).encode()
@@ -84,7 +108,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         for part in form.split("&"):
             if "=" in part:
                 k, v = part.split("=", 1)
-                fields[k] = v
+                fields[urllib.parse.unquote_plus(k)] = urllib.parse.unquote_plus(v)
 
         path = self.path
         if path.endswith("/getMe"):
@@ -93,8 +117,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         elif path.endswith("/sendMessage"):
             print(f"  sendMessage chat_id={fields.get('chat_id')} text={fields.get('text')!r}", flush=True)
             if fields.get("chat_id") == str(PEER_ID):
-                # The peer sees our send and starts up, posting its address.
-                state["peer_started"] = True
+                text = fields.get("text", "")
+                if text.startswith("PTUN READY"):
+                    # The peer confirms readiness — it answers with a fresh
+                    # READY line carrying our (test) secret. Each handshake
+                    # gets a fresh update_id, like a real Telegram update.
+                    state["peer_ready"] = True
+                    state["next_ready_uid"] += 1
+                elif text.startswith("PTUN v1 "):
+                    # The peer sees our address announcement and starts up,
+                    # posting its own address.
+                    state["peer_started"] = True
                 self._send({"ok": True, "result": {"message_id": 1}})
             else:
                 self._send({"ok": False, "description": "chat not found"})
@@ -102,10 +135,23 @@ class Handler(http.server.BaseHTTPRequestHandler):
             offset = int(fields.get("offset", "0") or 0)
             # Simulate the peer starting up after the first poll: before the
             # client has sent its own address, only the stale backlog exists.
+            # Real getUpdates semantics: return updates with update_id >= offset.
             if not state["peer_started"]:
-                visible = [u for u in STALE if u["update_id"] > offset]
+                visible = [u for u in STALE if u["update_id"] >= offset]
             else:
-                visible = [u for u in QUEUE if u["update_id"] > offset]
+                visible = [u for u in QUEUE if u["update_id"] >= offset]
+            if state["peer_ready"]:
+                ready = self._ready_line(state["next_ready_uid"])
+                if ready["update_id"] >= offset:
+                    visible = visible + [ready]
+            if SIGNAL_PREFIX:
+                visible = visible + [{"update_id": 900, "message": {
+                    "message_id": 900,
+                    "from": {"id": PEER_ID, "is_bot": True, "username": "peer_bot"},
+                    "chat": {"id": OWN_ID, "type": "private"},
+                    "date": NOW,
+                    "text": f"{SIGNAL_PREFIX}test-secret",
+                }}]
             print(f"  getUpdates offset={offset} -> {len(visible)} upd", flush=True)
             self._send({"ok": True, "result": visible})
         else:

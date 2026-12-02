@@ -35,7 +35,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tracing::{Instrument, info};
+use tracing::{debug, Instrument, info};
 
 use crate::cli::{self, Cli};
 use crate::config::Config;
@@ -44,7 +44,8 @@ use crate::quic;
 use crate::role::{self, Role};
 use crate::setup::{self, Setting, Setup, SetupBail, validated_to_setup};
 use crate::stun::discover_public_addr;
-use crate::telegram::Telegram;
+use crate::telegram::{READY_TIMEOUT_SECS, ROLE_GRACE_SECS};
+use crate::telegram_actor::{TelegramActor, TelegramEvent, WaitError};
 use crate::tui::{self, PromptOutcome, SetupOutcome, TuiEvent, TuiHandle};
 use crate::tui_state::{ExchangeMode, Phase, PhaseStatus};
 use crate::tunnel::{run_client_side, run_server_side};
@@ -107,9 +108,9 @@ pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> 
     };
     emit_selected_role(ui, &setup);
 
-    // The Telegram channel lives for the whole app: one instance (with its own
-    // getUpdates cursor) is shared across attempts and created lazily.
-    let mut telegram: Option<Telegram> = None;
+    // The Telegram channel lives for the whole app: one watcher task (with
+    // its own getUpdates cursor) is shared across attempts and created lazily.
+    let mut actor: Option<TelegramActor> = None;
 
     // Manual-mode state: the last peer address the operator gave us, and the
     // number of consecutive punch failures since that address was freshly
@@ -152,7 +153,7 @@ pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> 
             None
         };
 
-        match run_attempt(cfg, &setup, ui, &mut telegram, reuse_addr, prev_addr_hint).await {
+        match run_attempt(cfg, &setup, ui, &mut actor, reuse_addr, prev_addr_hint).await {
             Ok(report) => {
                 let AttemptReport {
                     outcome,
@@ -175,6 +176,7 @@ pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> 
                 match outcome {
                     AttemptOutcome::Retry(reason) => {
                         if ui.aborted() {
+                            send_bye_quietly(&mut actor, ui).await;
                             return Ok(());
                         }
                         if reason.contains("hole punching") || reason.contains("QUIC handshake") {
@@ -182,7 +184,14 @@ pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> 
                         } else {
                             consecutive_punch_failures = 0;
                         }
-                        let delay = retry_delay(attempt, rand::random::<f64>());
+                        // A peer-quit wake short-circuits the retry fast — the
+                        // peer is gone; a short wait is all we need to catch it
+                        // back (the peer's re-start drives the real work).
+                        let peer_gone = reason.contains("peer went away");
+                        let mut delay = retry_delay(attempt, rand::random::<f64>());
+                        if peer_gone {
+                            delay = Duration::from_secs(1);
+                        }
                         let msg = format!("{reason} — retrying in ~{}s", delay.as_secs().max(1));
                         // The banner shows the UPCOMING attempt number — the
                         // counter only increments at the top of the next loop
@@ -196,17 +205,40 @@ pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> 
                             // Non-TUI mode: keep the retry visible in plain text.
                             eprintln!("{msg}");
                         }
-                        // Race the backoff against a user abort so q/Ctrl-C
-                        // exits immediately instead of after the full delay.
+                        // Ask the peer we are re-establishing — unless the peer
+                        // is gone (a BYE'd peer is not going to hear it).
+                        if !peer_gone {
+                            send_renegotiate_quietly(&mut actor, ui).await;
+                        }
+                        // Race the backoff against a user abort AND against
+                        // the peer's signal lines, so a peer re-establishing
+                        // wakes us immediately instead of waiting out the delay.
                         tokio::select! {
                             _ = tokio::time::sleep(delay) => {}
-                            _ = wait_aborted(ui) => return Ok(()),
+                            sig = wait_signal(&mut actor, ui) => {
+                                if let Some(signal) = sig {
+                                    let why = match signal {
+                                        TelegramEvent::PeerBye => "peer went away while re-establishing",
+                                        TelegramEvent::PeerRenegotiate => "peer is re-establishing — waking to re-negotiate",
+                                        TelegramEvent::PeerReady | TelegramEvent::PeerRole(_) | TelegramEvent::PeerAddress(_) => "peer is back up — waking to re-establish",
+                                    };
+                                    ui.emit(TuiEvent::Log(tui::LogLevel::Info, why.to_string()));
+                                }
+                            }
+                            _ = wait_aborted(ui) => {
+                                send_bye_quietly(&mut actor, ui).await;
+                                return Ok(());
+                            }
                         }
                         if ui.aborted() {
+                            send_bye_quietly(&mut actor, ui).await;
                             return Ok(());
                         }
                     }
-                    AttemptOutcome::Abort => return Ok(()),
+                    AttemptOutcome::Abort => {
+                        send_bye_quietly(&mut actor, ui).await;
+                        return Ok(());
+                    }
                     AttemptOutcome::RoleConflict(their_role) => {
                         // v2: a conflict is a misconfiguration, not a transient
                         // failure. Stop the attempt, tell the operator, and force a
@@ -224,13 +256,21 @@ pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> 
                                 attempt = 0; // fresh attempt, no backoff
                                 emit_selected_role(ui, &setup);
                             }
-                            Ok(SetupOutcome::Abort) | Err(SetupBail::Aborted) => return Ok(()),
+                            Ok(SetupOutcome::Abort) | Err(SetupBail::Aborted) => {
+                                send_bye_quietly(&mut actor, ui).await;
+                                return Ok(());
+                            }
                             Err(SetupBail::Fatal(msg)) => return Err(anyhow::anyhow!(msg)),
                         }
                     }
                 }
             }
-            Err(e) => return Err(e),
+            Err(e) => {
+                // Fatal error — the run is over. Tell the peer we are gone
+                // too (best-effort), then propagate the error.
+                send_bye_quietly(&mut actor, ui).await;
+                return Err(e);
+            }
         }
     }
 }
@@ -269,7 +309,7 @@ async fn run_attempt(
     cfg: &Config,
     setup: &Setup,
     ui: &TuiHandle,
-    telegram: &mut Option<Telegram>,
+    actor: &mut Option<TelegramActor>,
     reuse_addr: Option<SocketAddr>,
     prev_addr_hint: Option<SocketAddr>,
 ) -> anyhow::Result<AttemptReport> {
@@ -286,7 +326,7 @@ async fn run_attempt(
         setup,
         &socket,
         ui,
-        telegram,
+        actor,
         reuse_addr,
         prev_addr_hint,
     )
@@ -483,6 +523,19 @@ async fn run_attempt(
                 }
             }
         },
+        sig = wait_signal(actor, ui) => match sig {
+            // A fresh signal interrupts the wait with a clear reason instead
+            // of waiting for the socket to die — the peer is already going.
+            Some(signal) => {
+                let reason = match signal {
+                    TelegramEvent::PeerBye => "peer went away",
+                    TelegramEvent::PeerRenegotiate => "peer is re-establishing",
+                    TelegramEvent::PeerReady | TelegramEvent::PeerRole(_) | TelegramEvent::PeerAddress(_) => "peer is back up — re-establishing",
+                };
+                AttemptOutcome::Retry(reason.to_string())
+            }
+            None => AttemptOutcome::Abort,
+        },
         _ = wait_aborted(ui) => AttemptOutcome::Abort,
     };
     let tunnel_up_for = started.elapsed();
@@ -503,6 +556,48 @@ async fn wait_aborted(ui: &TuiHandle) {
             return;
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+/// Poll the peer's signal lines via the watcher. Returns `None` when Telegram
+/// is unavailable (manual mode, or the watcher could not be initialized) or
+/// when the watcher hit the abort — in both cases the caller behaves exactly
+/// as if no signal could arrive.
+async fn wait_signal(
+    actor: &mut Option<TelegramActor>,
+    ui: &TuiHandle,
+) -> Option<TelegramEvent> {
+    let actor = actor.as_mut()?;
+    actor.await_event(None, || ui.aborted()).await.ok()
+}
+
+/// Send our `PTUN BYE` line to the peer — graceful quit. Best-effort and
+/// bounded (never block a quit path on a slow network): failures are logged
+/// and swallowed. A missing Telegram instance (manual mode) or missing
+/// secret is a silent no-op.
+async fn send_bye_quietly(actor: &mut Option<TelegramActor>, ui: &TuiHandle) {
+    let Some(actor) = actor.as_mut() else { return };
+    tokio::select! {
+        res = actor.send_bye() => {
+            if let Err(e) = res {
+                debug!("BYE send failed: {e:#}");
+            }
+        }
+        _ = wait_aborted(ui) => {}
+    }
+}
+
+/// Send our `PTUN RENEGOTIATE` line to the peer — we are re-establishing.
+/// Best-effort and bounded, exactly like [`send_bye_quietly`].
+async fn send_renegotiate_quietly(actor: &mut Option<TelegramActor>, ui: &TuiHandle) {
+    let Some(actor) = actor.as_mut() else { return };
+    tokio::select! {
+        res = actor.send_renegotiate() => {
+            if let Err(e) = res {
+                debug!("RENEGOTIATE send failed: {e:#}");
+            }
+        }
+        _ = wait_aborted(ui) => {}
     }
 }
 
@@ -532,17 +627,17 @@ async fn resolve_addrs(
     setup: &Setup,
     socket: &tokio::net::UdpSocket,
     ui: &TuiHandle,
-    telegram: &mut Option<Telegram>,
+    actor: &mut Option<TelegramActor>,
     reuse_addr: Option<SocketAddr>,
     prev_addr_hint: Option<SocketAddr>,
 ) -> anyhow::Result<(SocketAddr, SocketAddr, Option<Role>)> {
     match setup.channel {
         ExchangeMode::Manual => {
             let (public, peer) =
-                resolve_addrs_manual(cfg, socket, ui, telegram, reuse_addr, prev_addr_hint).await?;
+                resolve_addrs_manual(cfg, socket, ui, actor, reuse_addr, prev_addr_hint).await?;
             Ok((public, peer, None))
         }
-        ExchangeMode::Telegram => resolve_addrs_telegram(cfg, setup, socket, ui, telegram).await,
+        ExchangeMode::Telegram => resolve_addrs_telegram(cfg, setup, socket, ui, actor).await,
     }
 }
 
@@ -550,12 +645,15 @@ async fn resolve_addrs(
 /// (proves the peer is up), STUN, announce, wait for the peer's address.
 /// On any Telegram failure, falls back to the manual prompt (STUN runs
 /// first there, as in [`resolve_addrs_manual`]).
+///
+/// The watcher owns the whole Telegram stream — this function never sees a
+/// raw `UpdateMessage`; it only awaits classified [`TelegramEvent`]s.
 async fn resolve_addrs_telegram(
     cfg: &Config,
     setup: &Setup,
     socket: &tokio::net::UdpSocket,
     ui: &TuiHandle,
-    telegram: &mut Option<Telegram>,
+    actor: &mut Option<TelegramActor>,
 ) -> anyhow::Result<(SocketAddr, SocketAddr, Option<Role>)> {
     let tg_cfg = cfg
         .telegram
@@ -564,19 +662,19 @@ async fn resolve_addrs_telegram(
     ui.emit(TuiEvent::TelegramChannel(true));
     ui.set_exchange_mode(ExchangeMode::Telegram);
 
-    // Lazily initialize the shared client (getMe). On init failure, degrade to
-    // the manual prompt for THIS attempt — and leave the slot empty so the
+    // Lazily initialize the shared watcher (getMe). On init failure, degrade
+    // to the manual prompt for THIS attempt — and leave the slot empty so the
     // NEXT attempt retries the init (a transient network error must not
     // permanently disable Telegram).
-    if telegram.is_none() {
-        match Telegram::init(tg_cfg).await {
-            Ok(t) => {
+    if actor.is_none() {
+        match TelegramActor::start(tg_cfg).await {
+            Ok(a) => {
                 info!("exchanging readiness with the peer bot over Telegram…");
                 ui.emit(TuiEvent::Log(
                     tui::LogLevel::Info,
                     "exchanging readiness with the peer bot over Telegram…".into(),
                 ));
-                *telegram = Some(t);
+                *actor = Some(a);
             }
             Err(e) => {
                 let msg = format!(
@@ -587,39 +685,96 @@ async fn resolve_addrs_telegram(
                 ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
                 ui.set_exchange_mode(ExchangeMode::Manual);
                 let (public, peer) =
-                    resolve_addrs_manual(cfg, socket, ui, telegram, None, None).await?;
+                    resolve_addrs_manual(cfg, socket, ui, actor, None, None).await?;
                 return Ok((public, peer, None));
             }
         }
     }
 
-    // (1) Readiness + role handshake — sends our READY line + PTUN ROLE.
-    //     Legacy peers ignore the ROLE line; the peer's declared role (if any)
-    //     is captured for the cross-check. Any Telegram failure falls back to
-    //     the manual prompt for this attempt.
-    let peer_role = {
-        let tg = telegram.as_mut().expect("initialized above");
-        match tg
-            .handshake_with_role(tg_cfg, Some(setup.role), || ui.aborted())
+    // (1) Readiness + role handshake — send our READY (+ ROLE) and wait for
+    // the peer's READY (fresh, secret-matching). A late ROLE line is captured
+    // during a short grace window after the READY; an address line that
+    // arrives in flight is held for the address phase below (the peer may
+    // announce before we announce ourselves).
+    let mut peer_role: Option<Role> = None;
+    let mut pending_addr: Option<SocketAddr> = None;
+    {
+        if let Err(e) = actor
+            .as_mut()
+            .expect("watcher initialized above")
+            .send_ready(Some(setup.role))
             .await
         {
-            Ok(role) => role,
-            Err(e) => {
-                if ui.aborted() || error_says_aborted(&e) {
-                    return Err(anyhow::anyhow!("aborted by the user"));
+            if ui.aborted() {
+                return Err(anyhow::anyhow!("aborted by the user"));
+            }
+            let msg = format!(
+                "Timed out / failed sending the readiness handshake ({e:#}) — switching to the manual address prompt."
+            );
+            eprintln!("{msg}");
+            ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
+            ui.set_exchange_mode(ExchangeMode::Manual);
+            let (public, peer) =
+                resolve_addrs_manual(cfg, socket, ui, actor, None, None).await?;
+            return Ok((public, peer, None));
+        }
+        let deadline = Instant::now() + Duration::from_secs(READY_TIMEOUT_SECS);
+        let mut ready = false;
+        while !ready {
+            match actor
+                .as_mut()
+                .expect("watcher initialized above")
+                .await_event(Some(deadline), || ui.aborted())
+                .await
+            {
+                Ok(TelegramEvent::PeerReady) => ready = true,
+                Ok(TelegramEvent::PeerRole(role)) => peer_role = Some(role),
+                Ok(TelegramEvent::PeerAddress(addr)) => pending_addr = Some(addr),
+                Ok(_) => {}
+                Err(WaitError::Aborted) => {
+                    return Err(anyhow::anyhow!("aborted by the user"))
                 }
-                let msg = format!(
-                    "Timed out / failed waiting for the peer bot's readiness confirmation ({e:#}) — switching to the manual address prompt."
-                );
-                eprintln!("{msg}");
-                ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
-                ui.set_exchange_mode(ExchangeMode::Manual);
-                let (public, peer) =
-                    resolve_addrs_manual(cfg, socket, ui, telegram, None, None).await?;
-                return Ok((public, peer, None));
+                Err(_) => {
+                    let msg = "Timed out / failed waiting for the peer bot's readiness confirmation — switching to the manual address prompt.";
+                    eprintln!("{msg}");
+                    ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg.into()));
+                    ui.set_exchange_mode(ExchangeMode::Manual);
+                    let (public, peer) =
+                        resolve_addrs_manual(cfg, socket, ui, actor, None, None).await?;
+                    return Ok((public, peer, None));
+                }
             }
         }
-    };
+        // Role grace: only meaningful when we declared a role ourselves.
+        if peer_role.is_none() {
+            let grace = Instant::now() + Duration::from_secs(ROLE_GRACE_SECS);
+            loop {
+                match actor
+                    .as_mut()
+                    .expect("watcher initialized above")
+                    .await_event(Some(grace), || ui.aborted())
+                    .await
+                {
+                    Ok(TelegramEvent::PeerRole(role)) => {
+                        peer_role = Some(role);
+                        break;
+                    }
+                    Ok(TelegramEvent::PeerAddress(addr)) => pending_addr = Some(addr),
+                    Ok(_) => {}
+                    Err(WaitError::Aborted) => {
+                        return Err(anyhow::anyhow!("aborted by the user"))
+                    }
+                    Err(_) => break, // grace window elapsed — legacy peer?
+                }
+            }
+        }
+        match peer_role {
+            Some(r) => info!(?r, "peer role declared"),
+            None => debug!(
+                "no PTUN ROLE from peer within {ROLE_GRACE_SECS}s — legacy peer? IP-derived fallback applies"
+            ),
+        }
+    }
     info!("peer bot confirmed it is up — discovering our address");
     ui.emit(TuiEvent::Log(
         tui::LogLevel::Info,
@@ -640,10 +795,16 @@ async fn resolve_addrs_telegram(
     ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Done));
 
-    // (3) Announce our address, wait for the peer's.
-    let tg = telegram.as_mut().expect("initialized above");
-    if let Err(e) = tg.send_own_addr(public_addr).await {
-        if ui.aborted() || error_says_aborted(&e) {
+    // (3) Announce our address, wait for the peer's. An address the watcher
+    // handed back during the handshake (a peer that announced early) is
+    // accepted as-is — the peer is up and fresh either way.
+    if let Err(e) = actor
+        .as_mut()
+        .expect("watcher initialized above")
+        .send_announce(public_addr)
+        .await
+    {
+        if ui.aborted() {
             return Err(anyhow::anyhow!("aborted by the user"));
         }
         let msg = format!(
@@ -652,28 +813,40 @@ async fn resolve_addrs_telegram(
         eprintln!("{msg}");
         ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
         ui.set_exchange_mode(ExchangeMode::Manual);
-        let peer_addr = manual_peer_addr(cfg, Some(public_addr), ui, telegram, None).await?;
+        let peer_addr = manual_peer_addr(cfg, Some(public_addr), ui, actor, None).await?;
         return Ok((public_addr, peer_addr, None));
     }
 
-    match tg.wait_peer_addr(tg_cfg, || ui.aborted()).await {
-        Ok(addr) => {
-            ui.emit(TuiEvent::Phase(Phase::Exchange, PhaseStatus::Done));
-            Ok((public_addr, addr, peer_role))
-        }
-        Err(crate::telegram::TelegramError::Aborted) => Err(anyhow::anyhow!("aborted by the user")),
-        Err(e) => {
-            if ui.aborted() {
-                return Err(anyhow::anyhow!("aborted by the user"));
+    if let Some(addr) = pending_addr {
+        ui.emit(TuiEvent::Phase(Phase::Exchange, PhaseStatus::Done));
+        return Ok((public_addr, addr, peer_role));
+    }
+    let deadline = Instant::now() + Duration::from_secs(tg_cfg.timeout_secs);
+    loop {
+        match actor
+            .as_mut()
+            .expect("watcher initialized above")
+            .await_event(Some(deadline), || ui.aborted())
+            .await
+        {
+            Ok(TelegramEvent::PeerAddress(addr)) => {
+                ui.emit(TuiEvent::Phase(Phase::Exchange, PhaseStatus::Done));
+                return Ok((public_addr, addr, peer_role));
             }
-            let msg = format!(
-                "Timed out / failed waiting for the peer bot's address ({e}) — switching to the manual address prompt."
-            );
-            eprintln!("{msg}");
-            ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
-            ui.set_exchange_mode(ExchangeMode::Manual);
-            let peer_addr = manual_peer_addr(cfg, Some(public_addr), ui, telegram, None).await?;
-            Ok((public_addr, peer_addr, None))
+            Ok(TelegramEvent::PeerRole(role)) => peer_role = Some(role),
+            Ok(_) => {}
+            Err(WaitError::Aborted) => {
+                return Err(anyhow::anyhow!("aborted by the user"))
+            }
+            Err(_) => {
+                let msg = "Timed out / failed waiting for the peer bot's address — switching to the manual address prompt.";
+                eprintln!("{msg}");
+                ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg.into()));
+                ui.set_exchange_mode(ExchangeMode::Manual);
+                let peer_addr =
+                    manual_peer_addr(cfg, Some(public_addr), ui, actor, None).await?;
+                return Ok((public_addr, peer_addr, None));
+            }
         }
     }
 }
@@ -688,7 +861,7 @@ async fn resolve_addrs_manual(
     cfg: &Config,
     socket: &tokio::net::UdpSocket,
     ui: &TuiHandle,
-    telegram: &mut Option<Telegram>,
+    actor: &mut Option<TelegramActor>,
     reuse_addr: Option<SocketAddr>,
     prev_addr_hint: Option<SocketAddr>,
 ) -> anyhow::Result<(SocketAddr, SocketAddr)> {
@@ -727,7 +900,7 @@ async fn resolve_addrs_manual(
         return Ok((public_addr, reused));
     }
 
-    let peer_addr = manual_peer_addr(cfg, Some(public_addr), ui, telegram, prev_addr_hint).await?;
+    let peer_addr = manual_peer_addr(cfg, Some(public_addr), ui, actor, prev_addr_hint).await?;
     ui.emit(TuiEvent::Phase(Phase::Exchange, PhaseStatus::Done));
     Ok((public_addr, peer_addr))
 }
@@ -752,7 +925,7 @@ async fn manual_peer_addr(
     cfg: &Config,
     own_addr: Option<SocketAddr>,
     ui: &TuiHandle,
-    telegram: &mut Option<Telegram>,
+    actor: &mut Option<TelegramActor>,
     prev_addr_hint: Option<SocketAddr>,
 ) -> anyhow::Result<SocketAddr> {
     loop {
@@ -762,22 +935,21 @@ async fn manual_peer_addr(
         let mode = ui.exchange_mode();
 
         if mode == ExchangeMode::Telegram {
-            // Lazily initialize the shared signaling client (getMe) on first
-            // entry. On failure, degrade to the manual prompt for this
-            // iteration — and leave the slot empty so the next call retries.
-            if telegram.is_none() {
+            // Lazily initialize the shared watcher (getMe) on first entry. On
+            // failure, degrade to the manual prompt for this iteration — and
+            // leave the slot empty so the next call retries.
+            if actor.is_none() {
                 let Some(tg_cfg) = &cfg.telegram else {
-                    // No `[telegram]` table: degrade to the manual prompt.
                     ui.set_exchange_mode(ExchangeMode::Manual);
                     continue;
                 };
-                match Telegram::init(tg_cfg).await {
-                    Ok(t) => {
+                match TelegramActor::start(tg_cfg).await {
+                    Ok(a) => {
                         ui.emit(TuiEvent::Log(
                             tui::LogLevel::Info,
                             "waiting for the peer bot's address over Telegram…".into(),
                         ));
-                        *telegram = Some(t);
+                        *actor = Some(a);
                     }
                     Err(e) => {
                         let msg = format!(
@@ -791,7 +963,7 @@ async fn manual_peer_addr(
                     }
                 }
             }
-            let Some(tg) = telegram.as_mut() else {
+            let Some(actor) = actor.as_mut() else {
                 continue;
             };
             let Some(tg_cfg) = &cfg.telegram else {
@@ -802,14 +974,12 @@ async fn manual_peer_addr(
             // Telegram toggle where the peer is trivially up), so an address
             // must be available to announce.
             let Some(own_addr) = own_addr else {
-                // Should not happen: the handshake variant is not reachable
-                // from here. Degrade to the prompt rather than panic.
                 ui.set_exchange_mode(ExchangeMode::Manual);
                 continue;
             };
 
-            if let Err(e) = tg.send_own_addr(own_addr).await {
-                if ui.aborted() || error_says_aborted(&e) {
+            if let Err(e) = actor.send_announce(own_addr).await {
+                if ui.aborted() {
                     return Err(anyhow::anyhow!("aborted by the user"));
                 }
                 let msg = format!(
@@ -822,24 +992,28 @@ async fn manual_peer_addr(
                 continue;
             }
 
-            match tg.wait_peer_addr(tg_cfg, || ui.aborted()).await {
-                Ok(addr) => return Ok(addr),
-                Err(crate::telegram::TelegramError::Aborted) => {
-                    return Err(anyhow::anyhow!("aborted by the user"));
-                }
-                Err(e) => {
-                    if ui.aborted() {
+            let deadline = Instant::now() + Duration::from_secs(tg_cfg.timeout_secs);
+            loop {
+                match actor
+                    .await_event(Some(deadline), || ui.aborted())
+                    .await
+                {
+                    Ok(TelegramEvent::PeerAddress(addr)) => return Ok(addr),
+                    Ok(_) => {}
+                    Err(WaitError::Aborted) => {
                         return Err(anyhow::anyhow!("aborted by the user"));
                     }
-                    let msg = format!(
-                        "Timed out / failed waiting for the peer bot's address ({e}) — switching to the manual address prompt (press t to try Telegram again)."
-                    );
-                    eprintln!("{msg}");
-                    ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
-                    ui.set_exchange_mode(ExchangeMode::Manual);
-                    continue;
+                    Err(_) => break,
                 }
             }
+            if ui.aborted() {
+                return Err(anyhow::anyhow!("aborted by the user"));
+            }
+            let msg = "Timed out / failed waiting for the peer bot's address — switching to the manual address prompt (press t to try Telegram again).";
+            eprintln!("{msg}");
+            ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg.into()));
+            ui.set_exchange_mode(ExchangeMode::Manual);
+            continue;
         }
 
         // Manual mode — with an optional previous-address hint: an empty line
