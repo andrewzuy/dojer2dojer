@@ -240,6 +240,7 @@ Each release contains:
 | --- | --- |
 | `p2p-tunnel-vX.Y.Z-x86_64-unknown-linux-musl` | Linux x86_64 (static — no dependencies) |
 | `p2p-tunnel-vX.Y.Z-aarch64-unknown-linux-musl` | Linux ARM64 (static — Raspberry Pi & co.) |
+| `p2p-tunnel-vX.Y.Z-i686-unknown-linux-musl` | Linux i686 (32-bit x86, static — older / low-spec boxes) |
 | `p2p-tunnel-vX.Y.Z-aarch64-apple-darwin` | macOS (Apple Silicon) |
 | `p2p-tunnel-vX.Y.Z-x86_64-apple-darwin` | macOS (Intel) |
 | `p2p-tunnel-vX.Y.Z-x86_64-pc-windows-msvc.exe` | Windows x86_64 |
@@ -274,6 +275,9 @@ chmod +x p2p-tunnel-v0.1.0-x86_64-unknown-linux-musl
 ```sh
 cargo build --release
 # binary: target/release/p2p-tunnel
+
+# or for a static 32-bit x86 (i686) Linux binary:
+cargo build --release --target i686-unknown-linux-musl
 ```
 
 The binary is self-contained (no runtime dependencies beyond the usual

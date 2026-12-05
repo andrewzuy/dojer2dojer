@@ -47,8 +47,19 @@ jobs:
             target: aarch64-unknown-linux-musl
             bin: p2p-tunnel
             apt: musl-tools musl-dev gcc-aarch64-linux-gnu
-            cc: aarch64-linux-gnu-gcc
+            cc_aarch64: aarch64-linux-gnu-gcc
             rustflags: -C linker=aarch64-linux-gnu-gcc
+          # Static Linux i686 (musl) — 32-bit x86. Ubuntu's musl-tools only
+          # ships the x86_64 musl-gcc wrapper, so ring is built with clang
+          # and linked with rust-lld + a self-contained musl sysroot
+          # (--target is passed through by cc-rs).
+          - os: ubuntu-latest
+            target: i686-unknown-linux-musl
+            bin: p2p-tunnel
+            apt: clang llvm
+            cc_i686: clang
+            ar_i686: llvm-ar
+            rustflags: -C linker=rust-lld -C link-self-contained=yes
           # macOS Apple Silicon (native on the arm64 runner).
           - os: macos-latest
             target: aarch64-apple-darwin
@@ -76,9 +87,12 @@ jobs:
           sudo apt-get install -y -qq ${{ matrix.apt }}
       - name: build (release)
         env:
-          # Only meaningful for the aarch64-musl entry; empty (and ignored
-          # by cc-rs) for everything else.
-          CC_aarch64_unknown_linux_musl: ${{ matrix.cc }}
+          # Only meaningful for the cross-compiled musl entries; empty
+          # (and ignored by cc-rs) for everything else.
+          CC_aarch64_unknown_linux_musl: ${{ matrix.cc_aarch64 }}
+          AR_aarch64_unknown_linux_musl: ${{ matrix.ar_aarch64 }}
+          CC_i686_unknown_linux_musl: ${{ matrix.cc_i686 }}
+          AR_i686_unknown_linux_musl: ${{ matrix.ar_i686 }}
           RUSTFLAGS: ${{ matrix.rustflags }}
         run: cargo build --release --target ${{ matrix.target }}
       - name: stage binary

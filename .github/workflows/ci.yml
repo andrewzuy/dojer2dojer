@@ -48,25 +48,46 @@ jobs:
 
   # Portable static Linux binary (musl) for easy distribution.
   linux-static:
-    name: static musl binary — linux x86_64
+    name: static musl binary — linux ${{ matrix.target }}
     needs: lint
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # cc-rs finds `musl-gcc` from musl-tools for ring's C build.
+          - target: x86_64-unknown-linux-musl
+            apt: musl-tools musl-dev
+          # 32-bit x86: Ubuntu's musl-tools only ships the x86_64 musl-gcc
+          # wrapper, so ring is built with clang and linked with rust-lld +
+          # a self-contained musl sysroot (--target is passed by cc-rs).
+          - target: i686-unknown-linux-musl
+            apt: clang llvm
+            cc_i686: clang
+            ar_i686: llvm-ar
+            rustflags: -C linker=rust-lld -C link-self-contained=yes
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-linux-musl
+          targets: ${{ matrix.target }}
       - uses: Swatinem/rust-cache@v2
       - name: install musl toolchain
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y -qq musl-tools musl-dev
+          sudo apt-get install -y -qq ${{ matrix.apt }}
       - name: build (release, musl)
-        run: cargo build --release --target x86_64-unknown-linux-musl
+        env:
+          # Only meaningful for the i686 entry; empty (and ignored by
+          # cc-rs) for everything else.
+          CC_i686_unknown_linux_musl: ${{ matrix.cc_i686 }}
+          AR_i686_unknown_linux_musl: ${{ matrix.ar_i686 }}
+          RUSTFLAGS: ${{ matrix.rustflags }}
+        run: cargo build --release --target ${{ matrix.target }}
       - name: stage artifact
-        run: cp target/x86_64-unknown-linux-musl/release/p2p-tunnel p2p-tunnel-x86_64-unknown-linux-musl
+        run: cp target/${{ matrix.target }}/release/p2p-tunnel p2p-tunnel-${{ matrix.target }}
       - name: upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: p2p-tunnel-x86_64-linux-musl
-          path: p2p-tunnel-x86_64-unknown-linux-musl
+          name: p2p-tunnel-${{ matrix.target }}
+          path: p2p-tunnel-${{ matrix.target }}
