@@ -244,10 +244,8 @@ impl TuiHandle {
         // Reflect the form's initial channel so the pre-submit footer and the
         // render loop's `state.exchange_mode` agree with what the operator is
         // about to confirm.
-        self.mode.store(
-            form.channel.to_bits(),
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        self.mode
+            .store(form.channel.to_bits(), std::sync::atomic::Ordering::Relaxed);
         tx.send(TuiEvent::Setup { form, reply_tx }).ok()?;
         reply_rx.recv().ok()
     }
@@ -511,10 +509,7 @@ fn run_loop(
                     LogLevel::Info,
                     format!("address exchange mode: {}", next.as_str()),
                 );
-                debug_log::push(
-                    "I",
-                    format!("address exchange mode: {}", next.as_str()),
-                );
+                debug_log::push("I", format!("address exchange mode: {}", next.as_str()));
             } else if matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
                 let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
                 s.show_debug = !s.show_debug;
@@ -575,7 +570,9 @@ fn prompt_editor(
             KeyCode::Char('c') if ctrl_c(&key) => break PromptOutcome::Aborted,
             // Ctrl-d: toggle the debug window (a printable 'd' still types).
             KeyCode::Char('d') | KeyCode::Char('D')
-                if key.modifiers.contains(crossterm::event::KeyModifiers::CONTROL) =>
+                if key
+                    .modifiers
+                    .contains(crossterm::event::KeyModifiers::CONTROL) =>
             {
                 let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
                 s.show_debug = !s.show_debug;
@@ -596,10 +593,7 @@ fn prompt_editor(
                     format!("address exchange mode: {}", next.as_str()),
                 );
                 drop(s);
-                debug_log::push(
-                    "I",
-                    format!("address exchange mode: {}", next.as_str()),
-                );
+                debug_log::push("I", format!("address exchange mode: {}", next.as_str()));
                 break PromptOutcome::ModeToggled;
             }
             KeyCode::Char(c) if c.is_ascii_graphic() || c == ' ' => {

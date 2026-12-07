@@ -15,8 +15,8 @@
 //! changed.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -25,7 +25,7 @@ use tracing::{debug, warn};
 
 use crate::config::TelegramConfig;
 use crate::role::Role;
-use crate::telegram::{Telegram, GET_UPDATES_TIMEOUT_SECS};
+use crate::telegram::{GET_UPDATES_TIMEOUT_SECS, Telegram};
 
 /// A classified event from the Telegram event stream — what the watcher
 /// emits. The supervisor maps these onto its retry/abort decisions.
@@ -283,11 +283,7 @@ async fn run_watcher(
 /// Send `PTUN READY` (+ `PTUN ROLE` when the caller declared a role). A
 /// legacy peer ignores the ROLE line — absence of the peer's own role line
 /// means "IP-derived fallback".
-async fn send_ready(
-    telegram: &Telegram,
-    secret: &str,
-    role: Option<Role>,
-) -> anyhow::Result<()> {
+async fn send_ready(telegram: &Telegram, secret: &str, role: Option<Role>) -> anyhow::Result<()> {
     telegram.send_ready(secret).await?;
     if let Some(role) = role {
         telegram.send_role(role).await?;

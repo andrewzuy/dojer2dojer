@@ -311,7 +311,10 @@ impl Telegram {
         self.call_with::<serde_json::Value>("sendMessage", &fields)
             .await
             .context("sending our PTUN BYE line to the peer bot")?;
-        info!(peer_bot_id = self.peer_bot_id, "sent PTUN BYE (graceful quit)");
+        info!(
+            peer_bot_id = self.peer_bot_id,
+            "sent PTUN BYE (graceful quit)"
+        );
         Ok(())
     }
 
@@ -574,11 +577,7 @@ impl Telegram {
                 &[("timeout", timeout.as_str()), ("offset", offset_s.as_str())],
             )
             .await?;
-        debug!(
-            count = updates.len(),
-            offset,
-            "getUpdates returned updates"
-        );
+        debug!(count = updates.len(), offset, "getUpdates returned updates");
         Ok(updates)
     }
 
@@ -1035,15 +1034,27 @@ mod tests {
     fn classify_signal_ignores_own_echo_unexpected_sender_and_non_bot() {
         let tg = tg_for_test(9001);
         assert_eq!(
-            tg.classify_signal(&msg(1001, true, "PTUN BYE shared-secret"), 1001, "shared-secret"),
+            tg.classify_signal(
+                &msg(1001, true, "PTUN BYE shared-secret"),
+                1001,
+                "shared-secret"
+            ),
             None
         );
         assert_eq!(
-            tg.classify_signal(&msg(7777, true, "PTUN BYE shared-secret"), 1001, "shared-secret"),
+            tg.classify_signal(
+                &msg(7777, true, "PTUN BYE shared-secret"),
+                1001,
+                "shared-secret"
+            ),
             None
         );
         assert_eq!(
-            tg.classify_signal(&msg(9001, false, "PTUN BYE shared-secret"), 1001, "shared-secret"),
+            tg.classify_signal(
+                &msg(9001, false, "PTUN BYE shared-secret"),
+                1001,
+                "shared-secret"
+            ),
             None
         );
     }
@@ -1052,15 +1063,27 @@ mod tests {
     fn classify_signal_rejects_mismatched_or_missing_secret() {
         let tg = tg_for_test(9001);
         assert_eq!(
-            tg.classify_signal(&msg(9001, true, "PTUN BYE wrong-secret"), 1001, "shared-secret"),
+            tg.classify_signal(
+                &msg(9001, true, "PTUN BYE wrong-secret"),
+                1001,
+                "shared-secret"
+            ),
             None
         );
         assert_eq!(
-            tg.classify_signal(&msg(9001, true, "PTUN RENEGOTIATE wrong-secret"), 1001, "shared-secret"),
+            tg.classify_signal(
+                &msg(9001, true, "PTUN RENEGOTIATE wrong-secret"),
+                1001,
+                "shared-secret"
+            ),
             None
         );
         assert_eq!(
-            tg.classify_signal(&msg(9001, true, "PTUN READY wrong-secret"), 1001, "shared-secret"),
+            tg.classify_signal(
+                &msg(9001, true, "PTUN READY wrong-secret"),
+                1001,
+                "shared-secret"
+            ),
             None
         );
         assert_eq!(
@@ -1079,7 +1102,11 @@ mod tests {
         let stale = msg_at(9001, true, "PTUN BYE shared-secret", now - 3600);
         assert_eq!(tg.classify_signal(&stale, 1001, "shared-secret"), None);
         assert_eq!(
-            tg.classify_signal(&msg(9001, true, "PTUN BYE trailing junk ok"), 1001, "shared-secret"),
+            tg.classify_signal(
+                &msg(9001, true, "PTUN BYE trailing junk ok"),
+                1001,
+                "shared-secret"
+            ),
             None // body is not exactly the secret
         );
         assert_eq!(

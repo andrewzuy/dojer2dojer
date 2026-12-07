@@ -35,7 +35,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tracing::{debug, Instrument, info};
+use tracing::{Instrument, debug, info};
 
 use crate::cli::{self, Cli};
 use crate::config::Config;
@@ -321,43 +321,34 @@ async fn run_attempt(
 
     // 2. Address exchange — Telegram-first with the READY + role handshake,
     // manual fallback. The peer's declared role comes back for the cross-check.
-    let (_public_addr, peer_addr, peer_role) = match resolve_addrs(
-        cfg,
-        setup,
-        &socket,
-        ui,
-        actor,
-        reuse_addr,
-        prev_addr_hint,
-    )
-    .await
-    {
-        Ok(x) => x,
-        Err(e) => {
-            // STUN failure inside the Telegram path is structural: abort with
-            // the error (the operator must fix the STUN server).
-            if error_says_stun_fatal(&e) {
-                return Err(e);
-            }
-            if ui.aborted() || error_says_aborted(&e) {
+    let (_public_addr, peer_addr, peer_role) =
+        match resolve_addrs(cfg, setup, &socket, ui, actor, reuse_addr, prev_addr_hint).await {
+            Ok(x) => x,
+            Err(e) => {
+                // STUN failure inside the Telegram path is structural: abort with
+                // the error (the operator must fix the STUN server).
+                if error_says_stun_fatal(&e) {
+                    return Err(e);
+                }
+                if ui.aborted() || error_says_aborted(&e) {
+                    return Ok(AttemptReport {
+                        outcome: AttemptOutcome::Abort,
+                        tunnel_up_for: Duration::ZERO,
+                        peer_addr: None,
+                    });
+                }
+                if error_says_eof(&e) {
+                    // Non-interactive Eof: the operator must configure stdin or a
+                    // peer address is required — fatal, no retry.
+                    return Err(e);
+                }
                 return Ok(AttemptReport {
-                    outcome: AttemptOutcome::Abort,
+                    outcome: AttemptOutcome::Retry(format!("address exchange failed: {e:#}")),
                     tunnel_up_for: Duration::ZERO,
                     peer_addr: None,
                 });
             }
-            if error_says_eof(&e) {
-                // Non-interactive Eof: the operator must configure stdin or a
-                // peer address is required — fatal, no retry.
-                return Err(e);
-            }
-            return Ok(AttemptReport {
-                outcome: AttemptOutcome::Retry(format!("address exchange failed: {e:#}")),
-                tunnel_up_for: Duration::ZERO,
-                peer_addr: None,
-            });
-        }
-    };
+        };
 
     if ui.aborted() {
         return Ok(AttemptReport {
@@ -563,10 +554,7 @@ async fn wait_aborted(ui: &TuiHandle) {
 /// is unavailable (manual mode, or the watcher could not be initialized) or
 /// when the watcher hit the abort — in both cases the caller behaves exactly
 /// as if no signal could arrive.
-async fn wait_signal(
-    actor: &mut Option<TelegramActor>,
-    ui: &TuiHandle,
-) -> Option<TelegramEvent> {
+async fn wait_signal(actor: &mut Option<TelegramActor>, ui: &TuiHandle) -> Option<TelegramEvent> {
     let actor = actor.as_mut()?;
     actor.await_event(None, || ui.aborted()).await.ok()
 }
@@ -714,8 +702,7 @@ async fn resolve_addrs_telegram(
             eprintln!("{msg}");
             ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
             ui.set_exchange_mode(ExchangeMode::Manual);
-            let (public, peer) =
-                resolve_addrs_manual(cfg, socket, ui, actor, None, None).await?;
+            let (public, peer) = resolve_addrs_manual(cfg, socket, ui, actor, None, None).await?;
             return Ok((public, peer, None));
         }
         let deadline = Instant::now() + Duration::from_secs(READY_TIMEOUT_SECS);
@@ -731,9 +718,7 @@ async fn resolve_addrs_telegram(
                 Ok(TelegramEvent::PeerRole(role)) => peer_role = Some(role),
                 Ok(TelegramEvent::PeerAddress(addr)) => pending_addr = Some(addr),
                 Ok(_) => {}
-                Err(WaitError::Aborted) => {
-                    return Err(anyhow::anyhow!("aborted by the user"))
-                }
+                Err(WaitError::Aborted) => return Err(anyhow::anyhow!("aborted by the user")),
                 Err(_) => {
                     let msg = "Timed out / failed waiting for the peer bot's readiness confirmation — switching to the manual address prompt.";
                     eprintln!("{msg}");
@@ -761,9 +746,7 @@ async fn resolve_addrs_telegram(
                     }
                     Ok(TelegramEvent::PeerAddress(addr)) => pending_addr = Some(addr),
                     Ok(_) => {}
-                    Err(WaitError::Aborted) => {
-                        return Err(anyhow::anyhow!("aborted by the user"))
-                    }
+                    Err(WaitError::Aborted) => return Err(anyhow::anyhow!("aborted by the user")),
                     Err(_) => break, // grace window elapsed — legacy peer?
                 }
             }
@@ -835,16 +818,13 @@ async fn resolve_addrs_telegram(
             }
             Ok(TelegramEvent::PeerRole(role)) => peer_role = Some(role),
             Ok(_) => {}
-            Err(WaitError::Aborted) => {
-                return Err(anyhow::anyhow!("aborted by the user"))
-            }
+            Err(WaitError::Aborted) => return Err(anyhow::anyhow!("aborted by the user")),
             Err(_) => {
                 let msg = "Timed out / failed waiting for the peer bot's address — switching to the manual address prompt.";
                 eprintln!("{msg}");
                 ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg.into()));
                 ui.set_exchange_mode(ExchangeMode::Manual);
-                let peer_addr =
-                    manual_peer_addr(cfg, Some(public_addr), ui, actor, None).await?;
+                let peer_addr = manual_peer_addr(cfg, Some(public_addr), ui, actor, None).await?;
                 return Ok((public_addr, peer_addr, None));
             }
         }
@@ -994,10 +974,7 @@ async fn manual_peer_addr(
 
             let deadline = Instant::now() + Duration::from_secs(tg_cfg.timeout_secs);
             loop {
-                match actor
-                    .await_event(Some(deadline), || ui.aborted())
-                    .await
-                {
+                match actor.await_event(Some(deadline), || ui.aborted()).await {
                     Ok(TelegramEvent::PeerAddress(addr)) => return Ok(addr),
                     Ok(_) => {}
                     Err(WaitError::Aborted) => {

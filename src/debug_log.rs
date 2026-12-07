@@ -76,9 +76,10 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
 fn scrub_with(value: &str, secret: Option<&str>) -> String {
     let mut out = value.to_string();
     if let Some(secret) = secret
-        && !secret.is_empty() {
-            out = out.replace(secret, "[redacted-secret]");
-        }
+        && !secret.is_empty()
+    {
+        out = out.replace(secret, "[redacted-secret]");
+    }
     scrub_token(&out)
 }
 
@@ -144,7 +145,10 @@ impl DebugLog {
 
     /// Scrub, cap, insert and trim one line. `at` is the capture time.
     pub fn push(&mut self, at: Instant, level: &'static str, message: String) {
-        let message = truncate(&scrub_with(&message, current_secret().as_deref()), MAX_LINE_CHARS);
+        let message = truncate(
+            &scrub_with(&message, current_secret().as_deref()),
+            MAX_LINE_CHARS,
+        );
         if message.trim().is_empty() {
             return;
         }
@@ -194,8 +198,15 @@ static SECRET: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 /// disables scrubbing of the secret (nothing is ever printed anyway).
 pub fn set_secret(secret: &str) {
     let secret = secret.trim().to_string();
-    let mut slot = SECRET.get_or_init(|| Mutex::new(None)).lock().unwrap_or_else(|p| p.into_inner());
-    *slot = if secret.is_empty() { None } else { Some(secret) };
+    let mut slot = SECRET
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
+    *slot = if secret.is_empty() {
+        None
+    } else {
+        Some(secret)
+    };
 }
 
 /// The process-wide buffer.
@@ -230,7 +241,12 @@ pub fn len() -> usize {
 
 /// Snapshot of the buffered lines (cloned, newest last).
 pub fn snapshot() -> Vec<DebugLine> {
-    buffer().lock().unwrap_or_else(|p| p.into_inner()).lines().cloned().collect()
+    buffer()
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .lines()
+        .cloned()
+        .collect()
 }
 
 /// Map a `tracing` level to our single-char tag.
@@ -297,12 +313,13 @@ impl<S: tracing::Subscriber> Layer<S> for CollectorLayer {
             return;
         }
         let tag = tag_for(meta.level());
-        let mut visitor = MessageVisitor { message: String::new() };
+        let mut visitor = MessageVisitor {
+            message: String::new(),
+        };
         event.record(&mut visitor);
         push(tag, visitor.message);
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -345,14 +362,14 @@ mod tests {
         );
         // The bot API token also shows up in URLs — scrub it too.
         assert_eq!(
-            scrub_with("getMe: https://api.telegram.org/bot123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA", None),
+            scrub_with(
+                "getMe: https://api.telegram.org/bot123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+                None
+            ),
             "getMe: https://api.telegram.org/[redacted-token]"
         );
         // Short strings that merely contain "bot" (e.g. "bolt") are untouched.
-        assert_eq!(
-            scrub_with("boltsn", None),
-            "boltsn"
-        );
+        assert_eq!(scrub_with("boltsn", None), "boltsn");
     }
 
     #[test]
@@ -390,7 +407,11 @@ mod tests {
         set_secret("s3cr3t-value-0123456789");
         {
             let mut log = DebugLog::with_start(Instant::now());
-            log.push(Instant::now(), "D", "body s3cr3t-value-0123456789 payload".into());
+            log.push(
+                Instant::now(),
+                "D",
+                "body s3cr3t-value-0123456789 payload".into(),
+            );
             let line = log.lines().next().unwrap();
             assert!(!line.message.contains("s3cr3t-value-0123456789"));
             assert!(line.message.contains("[redacted-secret]"));

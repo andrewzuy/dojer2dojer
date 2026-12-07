@@ -79,10 +79,18 @@ async fn telegram_exchange_against_mock_bot_api() {
         // Loop until the peer's fresh address arrives (skipping the echo
         // and any stale line the watcher surfaces).
         while got.is_none() {
-            match actor.await_event(Some(std::time::Instant::now() + Duration::from_secs(5)), || false).await {
+            match actor
+                .await_event(
+                    Some(std::time::Instant::now() + Duration::from_secs(5)),
+                    || false,
+                )
+                .await
+            {
                 Ok(TelegramEvent::PeerAddress(addr)) => got = Some(addr),
                 Ok(_) => continue,
-                Err(WaitError::Timeout) => return Err(anyhow::anyhow!("timed out waiting for the peer address")),
+                Err(WaitError::Timeout) => {
+                    return Err(anyhow::anyhow!("timed out waiting for the peer address"));
+                }
                 Err(e) => return Err(anyhow::anyhow!("await_event failed: {e:?}")),
             }
         }
@@ -156,7 +164,10 @@ async fn wait_signal_against_mock(signal: &str) -> Result<TelegramEvent, String>
     let mut actor = TelegramActor::start(&cfg).await.expect("start watcher");
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        actor.await_event(Some(std::time::Instant::now() + Duration::from_secs(8)), || false),
+        actor.await_event(
+            Some(std::time::Instant::now() + Duration::from_secs(8)),
+            || false,
+        ),
     )
     .await;
 
@@ -181,7 +192,9 @@ async fn wait_signal_against_mock(signal: &str) -> Result<TelegramEvent, String>
 async fn wait_signal_returns_peer_bye_against_mock_bot_api() {
     match wait_signal_against_mock("BYE").await {
         Ok(sig) => assert!(matches!(sig, TelegramEvent::PeerBye), "got {sig:?}"),
-        Err(e) if e.starts_with("skip:") => { eprintln!("{e}"); }
+        Err(e) if e.starts_with("skip:") => {
+            eprintln!("{e}");
+        }
         Err(e) => panic!("{e}"),
     }
 }
@@ -190,7 +203,9 @@ async fn wait_signal_returns_peer_bye_against_mock_bot_api() {
 async fn wait_signal_returns_peer_renegotiate_against_mock_bot_api() {
     match wait_signal_against_mock("RENEGOTIATE").await {
         Ok(sig) => assert!(matches!(sig, TelegramEvent::PeerRenegotiate), "got {sig:?}"),
-        Err(e) if e.starts_with("skip:") => { eprintln!("{e}"); }
+        Err(e) if e.starts_with("skip:") => {
+            eprintln!("{e}");
+        }
         Err(e) => panic!("{e}"),
     }
 }
@@ -199,7 +214,9 @@ async fn wait_signal_returns_peer_renegotiate_against_mock_bot_api() {
 async fn wait_signal_returns_peer_up_against_mock_bot_api() {
     match wait_signal_against_mock("READY").await {
         Ok(sig) => assert!(matches!(sig, TelegramEvent::PeerReady), "got {sig:?}"),
-        Err(e) if e.starts_with("skip:") => { eprintln!("{e}"); }
+        Err(e) if e.starts_with("skip:") => {
+            eprintln!("{e}");
+        }
         Err(e) => panic!("{e}"),
     }
 }
