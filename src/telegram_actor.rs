@@ -14,6 +14,7 @@
 //! The pipeline emits `TuiEvent`s as before — nothing about the UI path
 //! changed.
 
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +80,9 @@ pub struct TelegramActor {
     commands: mpsc::UnboundedSender<ActorCommand>,
     events: mpsc::UnboundedReceiver<TelegramEvent>,
     stop: Arc<AtomicBool>,
+    /// Events handed back via [`push_back`](Self::push_back); replayed by
+    /// [`await_event`](Self::await_event) before anything new arrives.
+    pending: VecDeque<TelegramEvent>,
 }
 
 impl TelegramActor {
@@ -100,7 +104,18 @@ impl TelegramActor {
             commands,
             events: events_rx,
             stop,
+            pending: VecDeque::new(),
         })
+    }
+
+    /// Hand an event back so a *later* phase can still see it. The event
+    /// stream is single-consumer: a monitor that consumes, say, the peer's
+    /// `READY` to wake a retry must not starve the next attempt's handshake,
+    /// which awaits exactly that event. Pushed-back events replay first and
+    /// in order (they were classified fresh when the watcher saw them — the
+    /// replay only bridges phases of the *same* process, seconds apart).
+    pub fn push_back(&mut self, ev: TelegramEvent) {
+        self.pending.push_back(ev);
     }
 
     /// Send our readiness handshake (`PTUN READY`, plus `PTUN ROLE` when the
@@ -153,6 +168,10 @@ impl TelegramActor {
     ) -> Result<TelegramEvent, WaitError> {
         if is_aborted() {
             return Err(WaitError::Aborted);
+        }
+        // Pushed-back events replay before anything new arrives.
+        if let Some(ev) = self.pending.pop_front() {
+            return Ok(ev);
         }
         if let Some(d) = deadline {
             let remaining = d.saturating_duration_since(Instant::now());
@@ -289,4 +308,60 @@ async fn send_ready(telegram: &Telegram, secret: &str, role: Option<Role>) -> an
         telegram.send_role(role).await?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Build an actor wired to a test-controlled event channel (no I/O).
+    fn test_actor() -> (TelegramActor, mpsc::UnboundedSender<TelegramEvent>) {
+        let (commands, _cmd_rx) = mpsc::unbounded_channel();
+        let (event_tx, events_rx) = mpsc::unbounded_channel();
+        (
+            TelegramActor {
+                commands,
+                events: events_rx,
+                stop: Arc::new(AtomicBool::new(false)),
+                pending: VecDeque::new(),
+            },
+            event_tx,
+        )
+    }
+
+    #[tokio::test]
+    async fn pushed_back_events_replay_before_live_channel() {
+        let addr: SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let (mut actor, event_tx) = test_actor();
+        actor.push_back(TelegramEvent::PeerReady);
+        actor.push_back(TelegramEvent::PeerAddress(addr));
+        event_tx
+            .send(TelegramEvent::PeerRole(Role::Server))
+            .unwrap();
+
+        let no_abort = || false;
+        assert_eq!(
+            actor.await_event(None, no_abort).await.unwrap(),
+            TelegramEvent::PeerReady
+        );
+        assert_eq!(
+            actor.await_event(None, no_abort).await.unwrap(),
+            TelegramEvent::PeerAddress(addr)
+        );
+        assert_eq!(
+            actor.await_event(None, no_abort).await.unwrap(),
+            TelegramEvent::PeerRole(Role::Server)
+        );
+    }
+
+    #[tokio::test]
+    async fn await_event_reports_abort_before_replaying() {
+        let (mut actor, _event_tx) = test_actor();
+        actor.push_back(TelegramEvent::PeerReady);
+        let err = actor
+            .await_event(None, || true)
+            .await
+            .expect_err("aborted closure must win");
+        assert!(matches!(err, WaitError::Aborted));
+    }
 }

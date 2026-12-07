@@ -556,7 +556,21 @@ async fn wait_aborted(ui: &TuiHandle) {
 /// as if no signal could arrive.
 async fn wait_signal(actor: &mut Option<TelegramActor>, ui: &TuiHandle) -> Option<TelegramEvent> {
     let actor = actor.as_mut()?;
-    actor.await_event(None, || ui.aborted()).await.ok()
+    let ev = actor.await_event(None, || ui.aborted()).await.ok()?;
+    // The event stream is single-consumer. READY / ROLE / address events
+    // carry state the *next* attempt's handshake awaits — a monitor that
+    // consumes one on the handshake's behalf must hand it back, or the new
+    // handshake deadlocks waiting for a READY that was already eaten here
+    // (found by the real-bots e2e drill: peer restart → monitor eats the
+    // peer's READY → re-handshake times out). BYE / RENEGOTIATE are
+    // one-shot wake triggers — dropping them is correct.
+    match ev {
+        TelegramEvent::PeerReady | TelegramEvent::PeerRole(_) | TelegramEvent::PeerAddress(_) => {
+            actor.push_back(ev)
+        }
+        TelegramEvent::PeerBye | TelegramEvent::PeerRenegotiate => {}
+    }
+    Some(ev)
 }
 
 /// Send our `PTUN BYE` line to the peer — graceful quit. Best-effort and
