@@ -774,6 +774,15 @@ contains helpers for a local two-NAT simulation (network namespaces +
 iptables): a fake STUN server that *is* the NAT, a TCP echo target, and a
 probe client.
 
+**Local two-process drill** (`tests/drill/run_drill.sh`): wires two real
+`p2p-tunnel` processes over loopback — a loopback STUN reflector, a
+relay-style mock Bot API (`tests/drill/relay_bot_api.py`: botA ⇄ botB,
+real per-bot update streams with offset semantics), and a line-echo
+TCP target — and exercises bring-up, echo through the tunnel, the
+presence heartbeat (including that duplicate heartbeat announcements do
+*not* kill the tunnel), and a peer restart (new "public" address) with
+re-negotiation via the Telegram registry.
+
 ### Repository layout
 
 ```
@@ -789,7 +798,8 @@ probe client.
 │   ├── telegram_exchange.rs   # integration test: full exchange vs. mock Bot API
 │   ├── tui_prompt.rs          # integration test: TUI prompt channel round-trip
 │   ├── telegram/mock_bot_api.py  # mock Telegram Bot API server for the exchange test
-│   └── nat-sim/               # Phase 12 helpers: fake STUN/NAT, echo target, probe client
+│   ├── nat-sim/               # Phase 12 helpers: fake STUN/NAT, echo target, probe client
+│   └── drill/                 # local two-process drill: relay Bot API, loopback STUN, echo target, runner
 └── src/
     ├── main.rs                # boot, wiring, error hints
     ├── supervisor.rs          # reconnect supervisor: one attempt = exchange → STUN → cross-check → punch → QUIC → tunnel
@@ -807,8 +817,9 @@ probe client.
     └── tui_state.rs           # TUI state (phases, logs, setup form) shared via an event channel
 ```
 
-`tests/` is the cargo integration-test directory; `tests/nat-sim/` and
-`tests/telegram/` hold Python helpers used by the `.rs` tests there.
+`tests/` is the cargo integration-test directory; `tests/nat-sim/`,
+`tests/telegram/` and `tests/drill/` hold Python helpers for the `.rs`
+tests there and for the manual drills.
 
 The full development plan lives in `plan.md` (repo parent directory);
 `PROGRESS.md` tracks what is done and what the next phase needs.
