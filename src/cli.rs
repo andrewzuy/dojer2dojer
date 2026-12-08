@@ -155,6 +155,7 @@ mod tests {
             peer_bot_id: 987654321,
             timeout_secs: 120,
             secret: Some("my-secret".into()),
+            announce_interval_secs: 20,
         }
     }
 

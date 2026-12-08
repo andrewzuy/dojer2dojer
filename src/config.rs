@@ -57,6 +57,13 @@ pub struct TelegramConfig {
     /// `telegram::Telegram::handshake`). Required for the `--telegram` path.
     #[serde(default)]
     pub secret: Option<String>,
+    /// How often (in seconds) to re-announce our `PTUN v1 <ip:port>` line
+    /// while the process lives — the Telegram layer's "DHT" presence beat.
+    /// The peer keeps a cache of the newest announcement, so an address
+    /// change (NAT rebind, new lease) is picked up within one interval
+    /// instead of a full re-exchange. `0` disables the heartbeat.
+    #[serde(default = "default_announce_interval_secs")]
+    pub announce_interval_secs: u64,
 }
 
 impl TelegramConfig {
@@ -76,6 +83,10 @@ impl TelegramConfig {
 
 fn default_telegram_timeout_secs() -> u64 {
     120
+}
+
+fn default_announce_interval_secs() -> u64 {
+    20
 }
 
 fn default_punch_interval_ms() -> u64 {
@@ -224,6 +235,7 @@ mod tests {
             peer_bot_id: 9,
             timeout_secs: 120,
             secret: Some("s".into()),
+            announce_interval_secs: 20,
         };
         assert!(base.is_complete());
         assert!(

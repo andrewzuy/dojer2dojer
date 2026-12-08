@@ -16,9 +16,16 @@
 //! - Manual mode caches the peer address between attempts; after two
 //!   consecutive punch failures with the cached address, the next attempt
 //!   re-prompts (showing the previous value) instead of reusing it.
-//! - If STUN fails inside the Telegram path, the run aborts with the error —
-//!   the root cause is almost certainly an unreachable STUN server, not
-//!   Telegram.
+//! - No phase stalls: STUN retries within the attempt, the READY handshake
+//!   re-sends every [`PHASE_RETRY_SECS`], the address wait re-announces on
+//!   the same cadence, and a punch failure (or a changed peer address) goes
+//!   back through the supervisor's retry loop — nothing aborts the run on a
+//!   transient failure any more.
+//! - The Telegram layer acts as a private presence registry (a "DHT"): each
+//!   side heartbeats its `PTUN v1 <ip:port>` line, the watcher caches the
+//!   peer's newest announcement, and the handshake takes a fast path off
+//!   that cache — so a peer whose IP changed is re-negotiated toward its
+//!   new address without a full re-exchange.
 //!
 //! Exits only on:
 //! - user abort (q / Esc / Ctrl-C) — clean exit,
@@ -35,7 +42,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
-use tracing::{Instrument, debug, info};
+use tracing::{Instrument, debug, info, warn};
 
 use crate::cli::{self, Cli};
 use crate::config::Config;
@@ -56,6 +63,17 @@ const BASE_BACKOFF_SECS: u64 = 2;
 const MAX_BACKOFF_SECS: u64 = 30;
 /// A tunnel up for at least this long resets the backoff clock.
 const STABLE_SECS: u64 = 30;
+
+/// No negotiation phase may sit idle longer than this: a wait longer than
+/// the window re-sends the phase's outbound signal (READY / announce) and
+/// re-checks the peer-address registry. The 10 s cadence keeps both sides'
+/// Telegram views converging even when a line is lost in flight.
+const PHASE_RETRY_SECS: u64 = 10;
+
+/// How recently the watcher's peer-address record counts as "the peer is up
+/// right now" — the registry ("DHT") fast path that skips the READY
+/// handshake. Comfortably under one heartbeat × a few missed beats.
+const CACHED_PEER_MAX_AGE: Duration = Duration::from_secs(90);
 
 /// Exponential backoff with full jitter, keyed off the number of the just-failed
 /// attempt (1-based): a delay uniform in `[0, min(MAX, BASE * 2^(n-1)))` seconds.
@@ -325,11 +343,6 @@ async fn run_attempt(
         match resolve_addrs(cfg, setup, &socket, ui, actor, reuse_addr, prev_addr_hint).await {
             Ok(x) => x,
             Err(e) => {
-                // STUN failure inside the Telegram path is structural: abort with
-                // the error (the operator must fix the STUN server).
-                if error_says_stun_fatal(&e) {
-                    return Err(e);
-                }
                 if ui.aborted() || error_says_aborted(&e) {
                     return Ok(AttemptReport {
                         outcome: AttemptOutcome::Abort,
@@ -383,17 +396,16 @@ async fn run_attempt(
         );
     }
 
-    // 4. Hole punch. A punch failure is transient — the peer may be down or
-    //    the binding expired; the supervisor retries.
+    // 4. Hole punch — with re-targeting: while punching we watch the Telegram
+    //    stream, so a peer whose address changed (NAT rebind) or restarted is
+    //    punched toward its *newest* evidence instead of a dead binding. A
+    //    punch failure stays transient — the supervisor retries.
     ui.emit(TuiEvent::Phase(Phase::Punch, PhaseStatus::Active));
-    let punch_result = tokio::select! {
-        r = punch(&socket, peer_addr, cfg)
-            .instrument(tracing::info_span!("punch", %peer_addr)) => r,
-        _ = wait_aborted(ui) => Err(anyhow::anyhow!("aborted by the user")),
-    };
-    match punch_result {
-        Ok(()) => {
+    let punch_result = punch_with_retarget(&socket, peer_addr, cfg, ui, actor).await;
+    let punch_target = match punch_result {
+        Ok(target) => {
             ui.emit(TuiEvent::Phase(Phase::Punch, PhaseStatus::Done));
+            target
         }
         Err(e) => {
             if ui.aborted() || error_says_aborted(&e) {
@@ -409,7 +421,7 @@ async fn run_attempt(
                 peer_addr: Some(peer_addr),
             });
         }
-    }
+    };
 
     // 5. Fresh self-signed certificate for the QUIC handshake.
     ui.emit(TuiEvent::Phase(Phase::Quic, PhaseStatus::Active));
@@ -454,7 +466,9 @@ async fn run_attempt(
             ui.emit(TuiEvent::LocalPort(port));
             info!("initiating QUIC connection to peer…");
             tokio::select! {
-                r = quic::connect(&endpoint, peer_addr)
+                // The address the punch actually succeeded toward — a
+                // re-target during the punch may have moved it.
+                r = quic::connect(&endpoint, punch_target)
                     .instrument(tracing::info_span!("quic_handshake")) => r,
                 _ = wait_aborted(ui) => Err(anyhow::anyhow!("aborted by the user")),
             }
@@ -484,50 +498,77 @@ async fn run_attempt(
 
     // 8. Tunnel — raced against the user's abort; the tunnel runs until the
     //    connection closes (peer exit or network loss).
-    let tunnel_future: std::pin::Pin<
+    let mut tunnel_future: std::pin::Pin<
         Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send>,
     > = match setup.setting {
         Setting::Client(port) => Box::pin(run_client_side(conn.clone(), port)),
         Setting::Server(addr) => Box::pin(run_server_side(conn.clone(), addr)),
     };
     let started = Instant::now();
-    let outcome = tokio::select! {
-        r = tunnel_future => match r {
-            Ok(()) => {
-                if ui.aborted() {
-                    AttemptOutcome::Abort
-                } else {
-                    AttemptOutcome::Retry("tunnel closed (connection dropped)".to_string())
-                }
-            }
-            Err(e) => {
-                if ui.aborted() || error_says_aborted(&e) {
-                    AttemptOutcome::Abort
-                } else {
-                    let chain = format!("{e:#}");
-                    // Structural: the operator must fix the config/port —
-                    // no point retrying forever.
-                    if chain.contains("bind local TCP listener") {
-                        return Err(e);
+    // The tunnel runs until the connection dies, the user aborts, or the peer
+    // signals a reason to re-establish. A *changed* peer address (heartbeat)
+    // is the one signal that invalidates the path immediately — the QUIC
+    // connection points at the old address, so re-negotiate right away
+    // instead of waiting for the socket to time out.
+    let outcome = loop {
+        tokio::select! {
+            r = tunnel_future.as_mut() => match r {
+                Ok(()) => {
+                    if ui.aborted() {
+                        break AttemptOutcome::Abort;
+                    } else {
+                        break AttemptOutcome::Retry("tunnel closed (connection dropped)".to_string());
                     }
-                    AttemptOutcome::Retry(format!("tunnel failed: {chain}"))
                 }
-            }
-        },
-        sig = wait_signal(actor, ui) => match sig {
-            // A fresh signal interrupts the wait with a clear reason instead
-            // of waiting for the socket to die — the peer is already going.
-            Some(signal) => {
-                let reason = match signal {
-                    TelegramEvent::PeerBye => "peer went away",
-                    TelegramEvent::PeerRenegotiate => "peer is re-establishing",
-                    TelegramEvent::PeerReady | TelegramEvent::PeerRole(_) | TelegramEvent::PeerAddress(_) => "peer is back up — re-establishing",
-                };
-                AttemptOutcome::Retry(reason.to_string())
-            }
-            None => AttemptOutcome::Abort,
-        },
-        _ = wait_aborted(ui) => AttemptOutcome::Abort,
+                Err(e) => {
+                    if ui.aborted() || error_says_aborted(&e) {
+                        break AttemptOutcome::Abort;
+                    } else {
+                        let chain = format!("{e:#}");
+                        // Structural: the operator must fix the config/port —
+                        // no point retrying forever.
+                        if chain.contains("bind local TCP listener") {
+                            return Err(e);
+                        }
+                        break AttemptOutcome::Retry(format!("tunnel failed: {chain}"));
+                    }
+                }
+            },
+            sig = wait_signal(actor, ui) => match sig {
+                // A fresh signal interrupts the wait with a clear reason
+                // instead of waiting for the socket to die — the peer is
+                // already going.
+                Some(TelegramEvent::PeerAddress(new)) if new != peer_addr => {
+                    info!(
+                        old = %peer_addr,
+                        new = %new,
+                        "peer address changed while the tunnel was up — re-establishing"
+                    );
+                    break AttemptOutcome::Retry(format!(
+                        "peer address changed {peer_addr} → {new}"
+                    ));
+                }
+                Some(TelegramEvent::PeerAddress(_)) => {
+                    // A duplicate presence heartbeat for the address we
+                    // already know — the tunnel stays up. Drop the pushed-back
+                    // copy so the next wait does not replay it instantly.
+                    if let Some(a) = actor.as_mut() {
+                        a.drain_liveness();
+                    }
+                    continue;
+                }
+                Some(signal) => {
+                    let reason = match signal {
+                        TelegramEvent::PeerBye => "peer went away",
+                        TelegramEvent::PeerRenegotiate => "peer is re-establishing",
+                        TelegramEvent::PeerReady | TelegramEvent::PeerRole(_) | TelegramEvent::PeerAddress(_) => "peer is back up — re-establishing",
+                    };
+                    break AttemptOutcome::Retry(reason.to_string());
+                }
+                None => break AttemptOutcome::Abort,
+            },
+            _ = wait_aborted(ui) => break AttemptOutcome::Abort,
+        }
     };
     let tunnel_up_for = started.elapsed();
 
@@ -622,11 +663,102 @@ fn error_says_eof(e: &anyhow::Error) -> bool {
     format!("{e:#}").contains("stdin closed")
 }
 
-/// Does the error message mark STUN failure inside the Telegram path?
-/// (Marked by `resolve_addrs_telegram` — an unreachable STUN server is not
-/// Telegram's fault, so the run aborts with the error.)
-fn error_says_stun_fatal(e: &anyhow::Error) -> bool {
-    format!("{e:#}").contains("STUN discovery failed during the Telegram address exchange")
+/// STUN discovery with an in-attempt retry: no phase may stall the run on a
+/// single bad sweep. Up to [`STUN_MAX_ATTEMPTS`] full server sweeps, 1 s
+/// apart; a final failure surfaces as a normal (retryable) exchange error.
+async fn discover_public_addr_retried(
+    socket: &tokio::net::UdpSocket,
+    servers: &[String],
+    ui: &TuiHandle,
+) -> anyhow::Result<SocketAddr> {
+    const STUN_MAX_ATTEMPTS: u32 = 3;
+    let mut last = anyhow::anyhow!("no STUN attempt made");
+    for attempt in 1..=STUN_MAX_ATTEMPTS {
+        let res = tokio::select! {
+            r = discover_public_addr(socket, servers)
+                .instrument(tracing::info_span!("stun", attempt)) => r,
+            _ = wait_aborted(ui) => return Err(anyhow::anyhow!("aborted by the user")),
+        };
+        match res {
+            Ok(addr) => return Ok(addr),
+            Err(e) => {
+                warn!(
+                    attempt,
+                    max = STUN_MAX_ATTEMPTS,
+                    error = %format!("{e:#}"),
+                    "STUN discovery failed — retrying"
+                );
+                ui.emit(TuiEvent::Log(
+                    tui::LogLevel::Warn,
+                    format!("STUN attempt {attempt}/{STUN_MAX_ATTEMPTS} failed — retrying"),
+                ));
+                last = e;
+                if attempt < STUN_MAX_ATTEMPTS {
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        _ = wait_aborted(ui) => return Err(anyhow::anyhow!("aborted by the user")),
+                    }
+                }
+            }
+        }
+    }
+    Err(anyhow::anyhow!(
+        "STUN discovery failed after {STUN_MAX_ATTEMPTS} attempts: {last:#}"
+    ))
+}
+
+/// Hole punch with re-targeting: while punching, watch the Telegram stream —
+/// if the peer's announced address changes (NAT rebind, new lease) the punch
+/// restarts toward the *new* address; a peer restart / re-announce /
+/// renegotiate signal also restarts it (fresh evidence the peer is there).
+/// Returns the address the punch actually succeeded toward — the caller must
+/// run QUIC against it, which may differ from the address this attempt
+/// started with.
+async fn punch_with_retarget(
+    socket: &tokio::net::UdpSocket,
+    peer_addr: SocketAddr,
+    cfg: &Config,
+    ui: &TuiHandle,
+    actor: &mut Option<TelegramActor>,
+) -> anyhow::Result<SocketAddr> {
+    let mut target = peer_addr;
+    loop {
+        let sig = tokio::select! {
+            r = punch(socket, target, cfg)
+                .instrument(tracing::info_span!("punch", %target)) => return r.map(|()| target),
+            sig = wait_signal(actor, ui) => sig,
+            _ = wait_aborted(ui) => return Err(anyhow::anyhow!("aborted by the user")),
+        };
+        match sig {
+            None => return Err(anyhow::anyhow!("aborted by the user")),
+            Some(TelegramEvent::PeerBye) => {
+                return Err(anyhow::anyhow!("peer went away during hole punching"));
+            }
+            Some(TelegramEvent::PeerAddress(new)) if new != target => {
+                info!(
+                    old = %target,
+                    new = %new,
+                    "peer address changed while punching — re-punching toward the new address"
+                );
+                ui.emit(TuiEvent::Log(
+                    tui::LogLevel::Info,
+                    format!("peer address changed ({target} → {new}) — re-punching"),
+                ));
+                target = new;
+            }
+            Some(_) => {
+                // Peer restarted, re-announced the same address, or is
+                // renegotiating: restart the punch — it re-sends immediately,
+                // and the timeout clock restarts with fresh liveness evidence.
+                debug!("peer liveness signal during punch — restarting the punch");
+            }
+        }
+        // The event was consumed to wake this phase; drop any pushed-back
+        // copy so the restart does not replay it instantly in a spin.
+        if let Some(a) = actor.as_mut() {
+            a.drain_liveness();
+        }
+    }
 }
 
 /// Resolve the peer's address for this attempt — Telegram-first (READY + role
@@ -702,10 +834,17 @@ async fn resolve_addrs_telegram(
     }
 
     // (1) Readiness + role handshake — send our READY (+ ROLE) and wait for
-    // the peer's READY (fresh, secret-matching). A late ROLE line is captured
-    // during a short grace window after the READY; an address line that
-    // arrives in flight is held for the address phase below (the peer may
-    // announce before we announce ourselves).
+    // the peer's READY (fresh, secret-matching). Two reliability rules:
+    // - the wait is chunked into PHASE_RETRY_SECS slices; every slice that
+    //   elapses re-sends our READY (a lost line must not stall the phase),
+    //   and re-checks the watcher's peer-address registry;
+    // - a *fresh* registry entry (the peer's heartbeat from a recent
+    //   exchange) proves the peer is up, so the handshake completes early —
+    //   the registry fast path also un-starves the handshake when a monitor
+    //   phase consumed the peer's READY line.
+    // A late ROLE line is captured during a short grace window after the
+    // READY; an address line that arrives in flight is held for the address
+    // phase below (the peer may announce before we announce ourselves).
     let mut peer_role: Option<Role> = None;
     let mut pending_addr: Option<SocketAddr> = None;
     {
@@ -730,10 +869,30 @@ async fn resolve_addrs_telegram(
         let deadline = Instant::now() + Duration::from_secs(READY_TIMEOUT_SECS);
         let mut ready = false;
         while !ready {
+            // Registry fast path (the "DHT" lookup): the peer announced
+            // within the last few beats — it is up, no READY needed.
+            if actor
+                .as_ref()
+                .expect("watcher initialized above")
+                .cached_peer_addr(CACHED_PEER_MAX_AGE)
+                .is_some()
+            {
+                info!("peer found in the Telegram registry — readiness handshake satisfied early");
+                ui.emit(TuiEvent::Log(
+                    tui::LogLevel::Info,
+                    "peer found in the Telegram registry — skipping the readiness wait".into(),
+                ));
+                break;
+            }
+            // Phase retry: re-send READY whenever the wait slice elapsed
+            // without the peer answering.
             match actor
                 .as_mut()
                 .expect("watcher initialized above")
-                .await_event(Some(deadline), || ui.aborted())
+                .await_event(
+                    Some(deadline.min(Instant::now() + Duration::from_secs(PHASE_RETRY_SECS))),
+                    || ui.aborted(),
+                )
                 .await
             {
                 Ok(TelegramEvent::PeerReady) => ready = true,
@@ -741,6 +900,29 @@ async fn resolve_addrs_telegram(
                 Ok(TelegramEvent::PeerAddress(addr)) => pending_addr = Some(addr),
                 Ok(_) => {}
                 Err(WaitError::Aborted) => return Err(anyhow::anyhow!("aborted by the user")),
+                Err(WaitError::Timeout) if Instant::now() < deadline => {
+                    // Slice elapsed — re-send our READY and keep waiting.
+                    debug!("no peer READY within {PHASE_RETRY_SECS}s — re-sending our handshake");
+                    if let Err(e) = actor
+                        .as_mut()
+                        .expect("watcher initialized above")
+                        .send_ready(Some(setup.role))
+                        .await
+                    {
+                        if ui.aborted() {
+                            return Err(anyhow::anyhow!("aborted by the user"));
+                        }
+                        let msg = format!(
+                            "Timed out / failed re-sending the readiness handshake ({e:#}) — switching to the manual address prompt."
+                        );
+                        eprintln!("{msg}");
+                        ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
+                        ui.set_exchange_mode(ExchangeMode::Manual);
+                        let (public, peer) =
+                            resolve_addrs_manual(cfg, socket, ui, actor, None, None).await?;
+                        return Ok((public, peer, None));
+                    }
+                }
                 Err(_) => {
                     let msg = "Timed out / failed waiting for the peer bot's readiness confirmation — switching to the manual address prompt.";
                     eprintln!("{msg}");
@@ -786,27 +968,23 @@ async fn resolve_addrs_telegram(
         "peer bot confirmed it is up — discovering our address".into(),
     ));
 
-    // (2) STUN — safe now: the peer is up and will be announcing soon. If STUN
-    //     fails here, abort with the error — the root cause is an unreachable
-    //     STUN server, not Telegram.
+    // (2) STUN — safe now: the peer is up and will be announcing soon.
+    // Retried within the attempt (a single bad sweep must not fail the run);
+    // a final failure surfaces as a retryable exchange error.
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Active));
-    let public_addr = tokio::select! {
-        r = discover_public_addr(socket, &cfg.stun_servers)
-            .instrument(tracing::info_span!("stun")) => r,
-        _ = wait_aborted(ui) => return Err(anyhow::anyhow!("aborted by the user")),
-    }
-    .context("STUN discovery failed during the Telegram address exchange")?;
+    let public_addr = discover_public_addr_retried(socket, &cfg.stun_servers, ui).await?;
     info!(%public_addr, "discovered public address");
     ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Done));
 
-    // (3) Announce our address, wait for the peer's. An address the watcher
-    // handed back during the handshake (a peer that announced early) is
-    // accepted as-is — the peer is up and fresh either way.
+    // (3) Announce our address — with the presence heartbeat armed, so the
+    // peer's registry keeps our *current* address even if it changes later —
+    // and wait for the peer's. An address the watcher handed back during the
+    // handshake (a peer that announced early) is accepted as-is.
     if let Err(e) = actor
         .as_mut()
         .expect("watcher initialized above")
-        .send_announce(public_addr)
+        .send_announce_keepalive(public_addr)
         .await
     {
         if ui.aborted() {
@@ -826,12 +1004,29 @@ async fn resolve_addrs_telegram(
         ui.emit(TuiEvent::Phase(Phase::Exchange, PhaseStatus::Done));
         return Ok((public_addr, addr, peer_role));
     }
+    // Registry fast path: the peer may have announced (heartbeat) while we
+    // were doing STUN — no need to wait for a duplicate line.
+    if let Some(addr) = actor
+        .as_ref()
+        .expect("watcher initialized above")
+        .cached_peer_addr(CACHED_PEER_MAX_AGE)
+    {
+        info!(%addr, "peer address taken from the Telegram registry");
+        ui.emit(TuiEvent::Phase(Phase::Exchange, PhaseStatus::Done));
+        return Ok((public_addr, addr, peer_role));
+    }
+    // Phase retry: the wait is chunked into PHASE_RETRY_SECS slices; each
+    // slice that elapses re-announces our address (and re-checks the
+    // registry), so a lost line converges within one window.
     let deadline = Instant::now() + Duration::from_secs(tg_cfg.timeout_secs);
     loop {
         match actor
             .as_mut()
             .expect("watcher initialized above")
-            .await_event(Some(deadline), || ui.aborted())
+            .await_event(
+                Some(deadline.min(Instant::now() + Duration::from_secs(PHASE_RETRY_SECS))),
+                || ui.aborted(),
+            )
             .await
         {
             Ok(TelegramEvent::PeerAddress(addr)) => {
@@ -841,6 +1036,37 @@ async fn resolve_addrs_telegram(
             Ok(TelegramEvent::PeerRole(role)) => peer_role = Some(role),
             Ok(_) => {}
             Err(WaitError::Aborted) => return Err(anyhow::anyhow!("aborted by the user")),
+            Err(WaitError::Timeout) if Instant::now() < deadline => {
+                if let Some(addr) = actor
+                    .as_ref()
+                    .expect("watcher initialized above")
+                    .cached_peer_addr(CACHED_PEER_MAX_AGE)
+                {
+                    info!(%addr, "peer address taken from the Telegram registry");
+                    ui.emit(TuiEvent::Phase(Phase::Exchange, PhaseStatus::Done));
+                    return Ok((public_addr, addr, peer_role));
+                }
+                debug!("no peer address within {PHASE_RETRY_SECS}s — re-announcing our address");
+                if let Err(e) = actor
+                    .as_mut()
+                    .expect("watcher initialized above")
+                    .send_announce_keepalive(public_addr)
+                    .await
+                {
+                    if ui.aborted() {
+                        return Err(anyhow::anyhow!("aborted by the user"));
+                    }
+                    let msg = format!(
+                        "Telegram signaling failed ({e:#}) — falling back to the manual address prompt."
+                    );
+                    eprintln!("{msg}");
+                    ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
+                    ui.set_exchange_mode(ExchangeMode::Manual);
+                    let peer_addr =
+                        manual_peer_addr(cfg, Some(public_addr), ui, actor, None).await?;
+                    return Ok((public_addr, peer_addr, None));
+                }
+            }
             Err(_) => {
                 let msg = "Timed out / failed waiting for the peer bot's address — switching to the manual address prompt.";
                 eprintln!("{msg}");
@@ -868,11 +1094,7 @@ async fn resolve_addrs_manual(
     prev_addr_hint: Option<SocketAddr>,
 ) -> anyhow::Result<(SocketAddr, SocketAddr)> {
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Active));
-    let public_addr = tokio::select! {
-        r = discover_public_addr(socket, &cfg.stun_servers)
-            .instrument(tracing::info_span!("stun")) => r,
-        _ = wait_aborted(ui) => return Err(anyhow::anyhow!("aborted by the user")),
-    }?;
+    let public_addr = discover_public_addr_retried(socket, &cfg.stun_servers, ui).await?;
     info!(%public_addr, "discovered public address");
     ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Done));
@@ -980,7 +1202,7 @@ async fn manual_peer_addr(
                 continue;
             };
 
-            if let Err(e) = actor.send_announce(own_addr).await {
+            if let Err(e) = actor.send_announce_keepalive(own_addr).await {
                 if ui.aborted() {
                     return Err(anyhow::anyhow!("aborted by the user"));
                 }
@@ -1085,14 +1307,6 @@ mod tests {
         // Jitter outside [0,1) is clamped rather than trusted blindly.
         let _ = retry_delay(5, -1.0);
         let _ = retry_delay(5, 42.0);
-    }
-
-    #[test]
-    fn stun_fatal_error_is_recognised() {
-        let e = anyhow::anyhow!("STUN discovery failed during the Telegram address exchange");
-        assert!(error_says_stun_fatal(&e));
-        let e_other = anyhow::anyhow!("hole punching failed");
-        assert!(!error_says_stun_fatal(&e_other));
     }
 
     #[test]

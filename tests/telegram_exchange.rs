@@ -64,6 +64,7 @@ async fn telegram_exchange_against_mock_bot_api() {
         peer_bot_id: 9001,
         timeout_secs: 15,
         secret: Some("test-secret".into()),
+        announce_interval_secs: 0, // heartbeat off — this test is one-shot
     };
     let mut actor = TelegramActor::start(&cfg).await.expect("start watcher");
 
@@ -160,6 +161,7 @@ async fn wait_signal_against_mock(signal: &str) -> Result<TelegramEvent, String>
         peer_bot_id: 9001,
         timeout_secs: 10,
         secret: Some("test-secret".into()),
+        announce_interval_secs: 0,
     };
     let mut actor = TelegramActor::start(&cfg).await.expect("start watcher");
     let result = tokio::time::timeout(

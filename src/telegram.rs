@@ -42,13 +42,17 @@
 //! is the peer's, not a stale or foreign message; the `date` staleness check
 //! guards against READY lines from earlier runs.
 //!
-//! **Stale-announcement handling.** Each side announces exactly once at the
-//! start of its exchange, so the *newest* `PTUN` line in the bot's update
-//! queue is the peer's most recent announcement. The watcher drops any stale
-//! line (older than [`MAX_ADDR_AGE_SECS`]) — a replayed announcement from the
-//! peer's previous run must never be accepted as a fresh address. A line old
-//! enough to belong to that stale run is ignored, so a stale address can't
-//! silently break hole-punching.
+//! **Stale-announcement handling.** Each side re-announces its address on a
+//! presence heartbeat (`[telegram].announce_interval_secs`), so the *newest*
+//! `PTUN` line in the bot's update queue is the peer's most recent
+//! announcement — and an address change (NAT rebind, new lease) reaches the
+//! peer within one interval. The watcher drops any stale line (older than
+//! [`MAX_ADDR_AGE_SECS`]) — a replayed announcement from the peer's previous
+//! run must never be accepted as a fresh address. A line old enough to
+//! belong to that stale run is ignored, so a stale address can't silently
+//! break hole-punching. The watcher also caches the newest announcement
+//! (see [`TelegramActor`](crate::telegram_actor::TelegramActor)) — the
+//! "DHT" record a later handshake can look up instead of re-exchanging.
 //!
 //! **Loop prevention** (the docs warn bots must terminate predictably):
 //! - we only ever *send* our own lines — never a reaction to an incoming

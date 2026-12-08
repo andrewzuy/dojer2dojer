@@ -415,7 +415,22 @@ capability. Each side's bot DMs the other side's bot:
 
 - `PTUN READY <secret>` at startup (before STUN) — proves the peer bot is up
 - `PTUN ROLE <client|server>` — declares the role, cross-checked by the peer
-- `PTUN v1 <ip:port>` — the public address, sent after STUN
+- `PTUN v1 <ip:port>` — the public address, sent after STUN **and re-sent
+  every `[telegram].announce_interval_secs`** — a presence heartbeat
+
+The channel doubles as a **private presence registry** (a one-entry "DHT"):
+each side keeps the peer's newest announcement and re-announces its own on a
+heartbeat, so the two machines converge on each other's *current* address
+even when a NAT rebind or a new DHCP lease moves it. Concretely:
+
+- the watcher caches every fresh `PTUN v1` line — a handshake that finds a
+  recent cache entry skips the READY wait ("DHT lookup" fast path);
+- no negotiation phase stalls: the READY handshake re-sends every 10 s,
+  the address wait re-announces every 10 s, and STUN retries within the
+  attempt — nothing gives up on a single lost line;
+- a peer address change mid-punch re-punches toward the new address;
+  mid-tunnel it triggers an immediate re-negotiation instead of waiting
+  for the dead connection to time out.
 
 This is **the default**, not an opt-in. The manual prompt remains the fallback
 whenever Telegram is unusable — no `[telegram]` table, an incomplete one, a
@@ -505,6 +520,7 @@ typing a key name wrong won't error out, so copy the shipped sample.
 | `[telegram].peer_bot_id` | `i64` | unset | The **peer bot's** numeric id — the `chat_id` its `PTUN` messages are sent to. |
 | `[telegram].secret` | `string` | unset | The shared secret for the readiness handshake (`PTUN READY`). Both sides must use the same value; without it the table is treated as unusable and the exchange falls back to manual. |
 | `[telegram].timeout_secs` | `u64` | `120` | How long to wait for the peer bot's address before falling back to the manual prompt. |
+| `[telegram].announce_interval_secs` | `u64` | `20` | How often to re-announce our `PTUN v1 <ip:port>` line while running — the presence heartbeat that keeps the peer's cached record of our address current (the Telegram layer's "DHT" beat). `0` disables the heartbeat. |
 
 The shipped sample `config.toml` (in the repo root) has the `role` key,
 both side keys, and the `[telegram]` table commented out with instructions;
