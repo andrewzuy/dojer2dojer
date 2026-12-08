@@ -555,7 +555,15 @@ async fn wait_aborted(ui: &TuiHandle) {
 /// when the watcher hit the abort — in both cases the caller behaves exactly
 /// as if no signal could arrive.
 async fn wait_signal(actor: &mut Option<TelegramActor>, ui: &TuiHandle) -> Option<TelegramEvent> {
-    let actor = actor.as_mut()?;
+    let Some(actor) = actor.as_mut() else {
+        // Manual mode (or watcher init failed): no signal can arrive. Pend
+        // forever instead of completing immediately — a ready `None` here
+        // would win the tokio::select! race, cancelling the retry backoff
+        // (tight spin, log flood) and, in the tunnel phase, aborting the
+        // connection the instant it came up.
+        std::future::pending::<()>().await;
+        return None;
+    };
     let ev = actor.await_event(None, || ui.aborted()).await.ok()?;
     // The event stream is single-consumer. READY / ROLE / address events
     // carry state the *next* attempt's handshake awaits — a monitor that

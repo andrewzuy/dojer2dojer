@@ -45,8 +45,10 @@ def xor_mapped_v4(ip: str, port: int) -> bytes:
 
 def ensure_dnat(fake_ip: str, port: int, real_ip: str) -> None:
     """Add the NAT mapping: fake_ip:port -> real_ip:port (idempotent)."""
+    # Rule body only — the program/table/chain-action prefix is prepended per
+    # call. (An earlier version kept "iptables -t nat" inside `base` as well,
+    # producing an invalid doubled command that made every DNAT rule fail.)
     base = [
-        "iptables", "-t", "nat",
         "-d", fake_ip, "-p", "udp", "--dport", str(port),
         "-j", "DNAT", "--to-destination", f"{real_ip}:{port}",
     ]
