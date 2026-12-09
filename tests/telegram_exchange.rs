@@ -70,9 +70,12 @@ async fn telegram_exchange_against_mock_bot_api() {
 
     // The exchange (send our addr → poll) is `send_announce` +
     // `await_event`. The mock keeps a stale PTUN line in the queue; the
-    // client must skip it via its `update_id` offset and reject it as
-    // stale by `date`, accepting only the peer's *fresh* address, which
-    // the mock posts once it sees our send.
+    // watcher must *drain* that backlog at startup instead of consuming it,
+    // accepting only the peer's *fresh* v2 address, which the mock posts
+    // once it sees our send. The mock then also delivers a *delayed* line
+    // from the peer's previous run (older epoch, older Telegram date) — the
+    // registry gate must reject it, so no second, different address may
+    // ever surface.
     let own: SocketAddr = "198.51.100.9:4433".parse().unwrap();
     let result = tokio::time::timeout(Duration::from_secs(10), async {
         actor.send_announce(own).await?;
@@ -95,7 +98,29 @@ async fn telegram_exchange_against_mock_bot_api() {
                 Err(e) => return Err(anyhow::anyhow!("await_event failed: {e:?}")),
             }
         }
-        Ok(got.unwrap())
+        let got = got.unwrap();
+        // Watch a bit longer: the mock delivers a delayed announcement from
+        // the peer's *previous* run right after the fresh one. The registry
+        // gate must drop it — the address may never change again.
+        let quiet_until = std::time::Instant::now() + Duration::from_millis(1500);
+        loop {
+            let remaining = quiet_until.saturating_duration_since(std::time::Instant::now());
+            if remaining.is_zero() {
+                break;
+            }
+            match actor.await_event(Some(quiet_until), || false).await {
+                Ok(TelegramEvent::PeerAddress(addr)) => {
+                    anyhow::ensure!(
+                        addr == got,
+                        "stale announcement leaked through the gate: {got} → {addr}"
+                    );
+                }
+                Ok(_) => {}
+                Err(WaitError::Timeout) => break, // quiet window passed — good
+                Err(e) => return Err(anyhow::anyhow!("await_event failed: {e:?}")),
+            }
+        }
+        Ok(got)
     })
     .await;
 

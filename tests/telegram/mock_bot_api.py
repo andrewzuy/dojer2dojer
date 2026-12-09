@@ -48,14 +48,27 @@ STALE = [
 ]
 # The peer's fresh address arrives *after* the run starts. Its update_id is
 # strictly higher than every stale one (real Telegram ids are monotonic) and
-# its date is current, so it is the one that must be accepted.
+# its date is current, so it is the one that must be accepted. It carries the
+# v2 ordered format: epoch 77 identifies the peer's current run.
 FRESH = {
     "update_id": 102, "message": {
         "message_id": 2,
         "from": {"id": PEER_ID, "is_bot": True, "username": "peer_bot"},
         "chat": {"id": OWN_ID, "type": "private"},
         "date": NOW,
-        "text": f"PTUN v1 {PEER_ADDR}",
+        "text": f"PTUN v2 77 1 {PEER_ADDR}",
+    }
+}
+# A *delayed* line from the peer's PREVIOUS run (epoch 76), delivered after
+# the fresh one. Its Telegram date is older than FRESH's, so the registry
+# gate must reject it — the peer address must never flip back to it.
+DELAYED_OLD_RUN = {
+    "update_id": 104, "message": {
+        "message_id": 5,
+        "from": {"id": PEER_ID, "is_bot": True, "username": "peer_bot"},
+        "chat": {"id": OWN_ID, "type": "private"},
+        "date": NOW - 30,
+        "text": "PTUN v2 76 9 192.0.2.55:1",
     }
 }
 # Our own echoed send, which the client must ignore (loop safety).
@@ -70,9 +83,10 @@ ECHO = {
 }
 
 # The full, time-ordered queue: stale backlog, then (once the peer "starts
-# up") the fresh peer msg + our echo. The client only sees entries whose
-# update_id > the offset it passes.
-QUEUE = STALE + [FRESH, ECHO]
+# up") the fresh peer msg + our echo + a delayed line from the peer's
+# previous run. The client only sees entries whose update_id >= the offset
+# it passes.
+QUEUE = STALE + [FRESH, ECHO, DELAYED_OLD_RUN]
 
 state = {"peer_started": False, "peer_ready": False, "next_ready_uid": 200}
 
@@ -124,7 +138,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     # gets a fresh update_id, like a real Telegram update.
                     state["peer_ready"] = True
                     state["next_ready_uid"] += 1
-                elif text.startswith("PTUN v1 "):
+                elif text.startswith("PTUN v1 ") or text.startswith("PTUN v2 "):
                     # The peer sees our address announcement and starts up,
                     # posting its own address.
                     state["peer_started"] = True

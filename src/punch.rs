@@ -7,6 +7,15 @@
 //!
 //! Both sides run the exact same code simultaneously; when both NATs have seen
 //! outbound traffic to each other, the inbound packets flow through.
+//!
+//! **Completion tail.** Punch completion is asymmetric: the first side to
+//! *receive* a packet would otherwise stop punching immediately — and a peer
+//! whose loop only starts (or only re-targets) a moment later would never
+//! see a packet and time out, while the finished side sits in the QUIC
+//! handshake forever. So after the first inbound packet the punch keeps
+//! sending for a short tail (a few intervals) before returning, giving the
+//! peer's loop a packet to complete on. The extra packets are harmless to a
+//! peer already past punching (QUIC drops them as unknown datagrams).
 
 use anyhow::Context;
 use std::net::SocketAddr;
@@ -55,6 +64,12 @@ pub async fn punch(socket: &UdpSocket, peer_addr: SocketAddr, cfg: &Config) -> a
     // was already sent above.
     tick.tick().await;
 
+    // How long to keep punching after the first inbound packet, so the
+    // peer's (possibly just-started or just-retargeted) loop completes on
+    // one of our packets — see the module docs.
+    let tail = (interval * 2).max(Duration::from_millis(500));
+    let mut done_at: Option<tokio::time::Instant> = None;
+
     loop {
         tokio::select! {
             _ = tick.tick() => {
@@ -65,6 +80,12 @@ pub async fn punch(socket: &UdpSocket, peer_addr: SocketAddr, cfg: &Config) -> a
                     .context("sending punch packet")?;
                 sent += 1;
                 debug!(peer = %peer_addr, sent, "sent punch packet");
+                // The completion tail elapsed — we're done.
+                if let Some(d) = done_at
+                    && tokio::time::Instant::now() >= d
+                {
+                    return Ok(());
+                }
             }
             res = socket.recv_from(&mut buf) => {
                 // On Windows, ICMP "port/host unreachable" replies to our
@@ -79,18 +100,28 @@ pub async fn punch(socket: &UdpSocket, peer_addr: SocketAddr, cfg: &Config) -> a
                     }
                 };
                 if from == peer_addr {
-                    info!(
-                        from = %from,
-                        bytes = n,
-                        sent,
-                        elapsed_ms = start.elapsed().as_millis(),
-                        "hole punched: packet received from peer"
-                    );
-                    return Ok(());
+                    if done_at.is_none() {
+                        info!(
+                            from = %from,
+                            bytes = n,
+                            sent,
+                            elapsed_ms = start.elapsed().as_millis(),
+                            "hole punched: packet received from peer"
+                        );
+                        // Keep punching for the tail so the peer's loop can
+                        // complete on our packets too — do NOT return yet.
+                        done_at = Some(tokio::time::Instant::now() + tail);
+                    }
+                    continue;
                 }
                 debug!(from = %from, "ignoring packet from non-peer address while punching");
             }
             _ = tokio::time::sleep_until(start + timeout) => {
+                // The overall timeout won — if the tail had already
+                // completed, report success rather than a timeout.
+                if done_at.is_some() {
+                    return Ok(());
+                }
                 anyhow::bail!(
                     "hole punching timed out after {}s: no packet from {peer_addr} \
                      (sent {sent} punch packets)",
@@ -140,6 +171,45 @@ mod tests {
             .await
             .expect("punch should succeed once peer replies");
         peer_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn punch_keeps_sending_after_completion_so_the_peer_completes() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr: SocketAddr = peer.local_addr().unwrap();
+        let my_addr = socket.local_addr().unwrap();
+
+        // The peer sends us one packet (we complete on it), then keeps
+        // listening: our completion tail must deliver *more* packets so a
+        // peer loop that starts late (or just re-targeted) also completes.
+        let peer_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            peer.send_to(b"punch one", my_addr).await.unwrap();
+            let mut tail_packets = 0u32;
+            let mut buf = [0u8; 64];
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(900);
+            loop {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
+                }
+                match tokio::time::timeout(remaining, peer.recv_from(&mut buf)).await {
+                    Ok(Ok((_n, _from))) => tail_packets += 1,
+                    _ => break,
+                }
+            }
+            tail_packets
+        });
+
+        punch(&socket, peer_addr, &test_cfg(50, 5))
+            .await
+            .expect("punch should succeed");
+        let tail_packets = peer_task.await.unwrap();
+        assert!(
+            tail_packets >= 2,
+            "the completion tail must keep punching after the first inbound packet (got {tail_packets})"
+        );
     }
 
     #[tokio::test]

@@ -25,7 +25,18 @@
 //!                         ; role declaration (v1.1, optional; sent right after
 //!                         ; READY; legacy peers ignore it — its absence means
 //!                         ; "IP-derived fallback" on the other side)
-//! PTUN v1 <ip:port>       ; the public address (sent only after the READY handshake)
+//! PTUN v2 <epoch> <seq> <ip:port>
+//!                         ; the public address (sent only after the READY
+//!                         ; handshake). <epoch> is a random non-zero u32 that
+//!                         ; identifies THIS run of the process (a peer restart
+//!                         ; gets a fresh one); <seq> counts announcements
+//!                         ; within a run, monotonically. Together they let the
+//!                         ; receiver order announcements and reject delayed,
+//!                         ; reordered or replayed lines that would otherwise
+//!                         ; clobber the registry with an outdated address.
+//! PTUN v1 <ip:port>       ; legacy address line (v1.0 peers). Still accepted
+//!                         ; on receive — no ordering info, so it only updates
+//!                         ; the registry while no ordered v2 record exists.
 //! PTUN BYE <secret>       ; "I am exiting gracefully" (sent once, at quit)
 //! PTUN RENEGOTIATE <secret>
 //!                         ; "I am re-establishing" (sent when entering the
@@ -46,13 +57,26 @@
 //! presence heartbeat (`[telegram].announce_interval_secs`), so the *newest*
 //! `PTUN` line in the bot's update queue is the peer's most recent
 //! announcement — and an address change (NAT rebind, new lease) reaches the
-//! peer within one interval. The watcher drops any stale line (older than
-//! [`MAX_ADDR_AGE_SECS`]) — a replayed announcement from the peer's previous
-//! run must never be accepted as a fresh address. A line old enough to
-//! belong to that stale run is ignored, so a stale address can't silently
-//! break hole-punching. The watcher also caches the newest announcement
-//! (see [`TelegramActor`](crate::telegram_actor::TelegramActor)) — the
-//! "DHT" record a later handshake can look up instead of re-exchanging.
+//! peer within one interval. Three layers keep an outdated address out of
+//! the registry:
+//! - the watcher drops any stale line (older than [`MAX_ADDR_AGE_SECS`]) —
+//!   a replayed announcement from the peer's previous run must never be
+//!   accepted as a fresh address;
+//! - at startup the watcher *drains* the pending update backlog
+//!   ([`Telegram::drain_backlog`]) instead of consuming it — Telegram
+//!   re-delivers every unacknowledged update when a cursor starts at 0,
+//!   and those lines may predate this run entirely;
+//! - `PTUN v2` lines carry `(epoch, seq)` ordering: the watcher accepts a
+//!   line only when it supersedes the cached record (see
+//!   [`announce_supersedes`](crate::telegram_actor::announce_supersedes)),
+//!   so a delayed or reordered line — even one from the peer's previous
+//!   run — can no longer flip the record back to an outdated address.
+//!
+//! The watcher caches the newest accepted announcement (see
+//! [`TelegramActor`](crate::telegram_actor::TelegramActor)) — the "DHT"
+//! record a later handshake can look up instead of re-exchanging. A `PTUN
+//! BYE` invalidates the record outright: a peer that said goodbye is not
+//! at its last announced address any more.
 //!
 //! **Loop prevention** (the docs warn bots must terminate predictably):
 //! - we only ever *send* our own lines — never a reaction to an incoming
@@ -74,8 +98,15 @@ use tracing::{debug, info, warn};
 use crate::config::TelegramConfig;
 use crate::role::Role;
 
-/// Marker line format shared with the peer: `PTUN v1 <ip:port>`.
+/// Marker line format shared with the peer: `PTUN v1 <ip:port>` — the
+/// legacy (v1.0) announcement, still accepted on receive.
 const PAYLOAD_PREFIX: &str = "PTUN v1 ";
+
+/// Marker line format for ordered announcements (v1.2): `PTUN v2 <epoch>
+/// <seq> <ip:port>`. `epoch` is a random non-zero u32 identifying this run
+/// of the process; `seq` counts announcements within the run. Sent by
+/// default; `PTUN v1` remains the fallback for legacy peers.
+const PAYLOAD_V2_PREFIX: &str = "PTUN v2 ";
 
 /// Marker line for the "I'm up, come find me" readiness handshake that must
 /// complete before either side announces an address (watched via
@@ -185,6 +216,16 @@ pub struct Telegram {
     /// Our own bot's numeric id (from `getMe`), so incoming echoes of our own
     /// sends can be recognized and ignored.
     own_bot_id: Option<i64>,
+    /// Random non-zero u32 identifying this run of the process — the epoch
+    /// half of the `PTUN v2 <epoch> <seq> <addr>` line. A restart draws a
+    /// fresh one, so the receiver can tell "the peer restarted" from "the
+    /// peer re-announced".
+    boot_epoch: u32,
+    /// Announcement counter within this run — the seq half of the v2 line.
+    /// Monotonic; every `PTUN v2` send (initial announce, re-announce,
+    /// heartbeat, retry) takes the next value, so the receiver can order
+    /// lines even when Telegram delivers them out of order.
+    announce_seq: std::sync::atomic::AtomicU32,
 }
 
 impl Telegram {
@@ -208,10 +249,24 @@ impl Telegram {
             token,
             peer_bot_id: cfg.peer_bot_id,
             own_bot_id: None,
+            // Replaced with the real epoch in `init` once the handle is
+            // complete; 0 is the "legacy" sentinel and never sent.
+            boot_epoch: 0,
+            announce_seq: std::sync::atomic::AtomicU32::new(0),
         };
         let own_bot_id = tg.fetch_own_bot_id().await?;
+        // Epoch 0 is the "legacy line" sentinel on the receiver side, so
+        // this run's epoch must never be 0.
+        let boot_epoch = loop {
+            let e = rand::random::<u32>();
+            if e != 0 {
+                break e;
+            }
+        };
         Ok(Self {
             own_bot_id: Some(own_bot_id),
+            boot_epoch,
+            announce_seq: std::sync::atomic::AtomicU32::new(0),
             ..tg
         })
     }
@@ -280,14 +335,21 @@ impl Telegram {
         Ok(())
     }
 
-    /// Announce our address to the peer bot.
+    /// Announce our address to the peer bot as an ordered `PTUN v2
+    /// <epoch> <seq> <addr>` line.
     ///
     /// Send this *after* the readiness handshake succeeded — i.e. once we
     /// know the peer is up. The protocol is: each side sends its own
-    /// `PTUN v1 <addr>` line to the peer bot; each side waits for the peer's
-    /// line as a [`TelegramEvent::PeerAddress`](crate::telegram_actor::TelegramEvent::PeerAddress).
+    /// announcement to the peer bot; each side waits for the peer's line as
+    /// a [`TelegramEvent::PeerAddress`](crate::telegram_actor::TelegramEvent::PeerAddress).
+    /// Every send takes the next `seq`, so the receiver can reject delayed
+    /// or reordered lines instead of letting the oldest arrival win.
     pub async fn send_announce(&self, own_addr: SocketAddr) -> anyhow::Result<()> {
-        let text = format!("{PAYLOAD_PREFIX}{own_addr}");
+        let seq = self
+            .announce_seq
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            + 1;
+        let text = format!("{PAYLOAD_V2_PREFIX}{} {seq} {own_addr}", self.boot_epoch);
         let chat_id = self.peer_bot_id.to_string();
         let fields: [(&str, &str); 2] = [("chat_id", &chat_id), ("text", &text)];
         self.call_with::<serde_json::Value>("sendMessage", &fields)
@@ -340,13 +402,14 @@ impl Telegram {
         Ok(())
     }
 
-    /// Classify one incoming message as a [`TelegramEvent`] — the event the
-    /// watcher emits. Fresh, secret-matching lines:
+    /// Classify one incoming message as a [`Classified`](crate::telegram_actor::Classified)
+    /// — the classified line the watcher acts on. Fresh, secret-matching lines:
     ///
-    /// - `PTUN BYE` / `PTUN RENEGOTIATE` → `PeerBye` / `PeerRenegotiate`
-    /// - `PTUN READY` → `PeerReady` (the peer is back up)
-    /// - `PTUN ROLE` → `PeerRole` (the peer declared its role — v1.1)
-    /// - `PTUN v1 <addr>` → `PeerAddress` (a fresh, well-formed announcement)
+    /// - `PTUN BYE` / `PTUN RENEGOTIATE` → `Classified::Event(PeerBye / PeerRenegotiate)`
+    /// - `PTUN READY` → `Classified::Event(PeerReady)` (the peer is back up)
+    /// - `PTUN ROLE` → `Classified::Event(PeerRole)` (the peer declared its role — v1.1)
+    /// - `PTUN v2 <epoch> <seq> <addr>` → `Classified::Announce` (ordered announcement)
+    /// - `PTUN v1 <addr>` → `Classified::Announce` (legacy, unordered)
     ///
     /// Own echoes, non-bot senders, unexpected senders and stale lines are
     /// ignored, exactly like the existing classify_* checks. Returns `None`
@@ -356,31 +419,40 @@ impl Telegram {
         msg: &UpdateMessage,
         own_id: i64,
         secret: &str,
-    ) -> Option<crate::telegram_actor::TelegramEvent> {
+    ) -> Option<crate::telegram_actor::Classified> {
         let text = msg.message.text.as_deref()?;
         let trimmed = text.trim();
         if trimmed.starts_with(BYE_PREFIX) || trimmed.starts_with(RENEGOTIATE_PREFIX) {
             let sig = self.classify_signal(msg, own_id, secret)?;
-            return Some(match sig {
+            return Some(crate::telegram_actor::Classified::Event(match sig {
                 SignalKind::Bye => crate::telegram_actor::TelegramEvent::PeerBye,
                 SignalKind::Renegotiate => crate::telegram_actor::TelegramEvent::PeerRenegotiate,
                 SignalKind::PeerUp => crate::telegram_actor::TelegramEvent::PeerReady,
-            });
+            }));
         }
         if trimmed.starts_with(READY_PREFIX) {
-            return self
-                .classify_ready(msg, own_id, secret)
-                .then_some(crate::telegram_actor::TelegramEvent::PeerReady);
+            return self.classify_ready(msg, own_id, secret).then_some(
+                crate::telegram_actor::Classified::Event(
+                    crate::telegram_actor::TelegramEvent::PeerReady,
+                ),
+            );
         }
         if trimmed.starts_with(ROLE_PREFIX) {
+            return self.classify_role(msg, own_id).map(|role| {
+                crate::telegram_actor::Classified::Event(
+                    crate::telegram_actor::TelegramEvent::PeerRole(role),
+                )
+            });
+        }
+        if trimmed.starts_with(PAYLOAD_V2_PREFIX) {
             return self
-                .classify_role(msg, own_id)
-                .map(crate::telegram_actor::TelegramEvent::PeerRole);
+                .classify_announce_v2(msg, own_id)
+                .map(crate::telegram_actor::Classified::Announce);
         }
         if trimmed.starts_with(PAYLOAD_PREFIX) {
             return self
-                .classify(msg, own_id)
-                .map(crate::telegram_actor::TelegramEvent::PeerAddress);
+                .classify_announce(msg, own_id)
+                .map(crate::telegram_actor::Classified::Announce);
         }
         None
     }
@@ -521,30 +593,108 @@ impl Telegram {
     }
 
     /// If this message is a *fresh* `PTUN v1 <addr>` line from the peer bot,
-    /// return the address. Own-bot echoes, other senders, malformed payloads
-    /// and stale announcements are ignored (loop prevention — we never reply
-    /// to bot messages).
-    fn classify(&self, msg: &UpdateMessage, own_id: i64) -> Option<SocketAddr> {
+    /// return it as a legacy (unordered) announcement — `epoch: 0`,
+    /// `seq: 0`. Own-bot echoes, other senders, malformed payloads and stale
+    /// announcements are ignored (loop prevention — we never reply to bot
+    /// messages).
+    fn classify_announce(
+        &self,
+        msg: &UpdateMessage,
+        own_id: i64,
+    ) -> Option<crate::telegram_actor::PeerAnnounce> {
         let text = msg.message.text.as_deref()?;
         let body = text.trim().strip_prefix(PAYLOAD_PREFIX)?;
+        if !self.peer_sender_is_fresh(msg, own_id) {
+            return None;
+        }
+        match crate::cli::parse_peer_addr(body) {
+            Ok(addr) => Some(crate::telegram_actor::PeerAnnounce {
+                epoch: 0,
+                seq: 0,
+                date: msg.message.date,
+                addr,
+            }),
+            Err(e) => {
+                warn!(text, error = %e, "ignoring malformed PTUN payload");
+                None
+            }
+        }
+    }
+
+    /// If this message is a *fresh* `PTUN v2 <epoch> <seq> <addr>` line from
+    /// the peer bot, return the ordered announcement. Malformed bodies, an
+    /// epoch of 0 (reserved as the legacy sentinel), own-bot echoes, other
+    /// senders and stale lines are ignored.
+    fn classify_announce_v2(
+        &self,
+        msg: &UpdateMessage,
+        own_id: i64,
+    ) -> Option<crate::telegram_actor::PeerAnnounce> {
+        let text = msg.message.text.as_deref()?;
+        let body = text.trim().strip_prefix(PAYLOAD_V2_PREFIX)?;
+        let mut it = body.split_whitespace();
+        let parsed: Option<(u32, u32, &str)> = match (it.next(), it.next(), it.next(), it.next()) {
+            (Some(epoch_s), Some(seq_s), Some(addr_s), None) => {
+                match (epoch_s.parse::<u32>(), seq_s.parse::<u32>()) {
+                    (Ok(epoch), Ok(seq)) => Some((epoch, seq, addr_s)),
+                    _ => {
+                        warn!(text, "ignoring malformed PTUN v2 line (bad epoch/seq)");
+                        None
+                    }
+                }
+            }
+            _ => {
+                warn!(text, "ignoring malformed PTUN v2 line (bad shape)");
+                None
+            }
+        };
+        let (epoch, seq, addr_s) = parsed?;
+        if epoch == 0 {
+            // 0 is the legacy sentinel on the receive side — a v2 line
+            // claiming it would collide with unordered legacy records.
+            warn!(text, "ignoring PTUN v2 line with reserved epoch 0");
+            return None;
+        }
+        if !self.peer_sender_is_fresh(msg, own_id) {
+            return None;
+        }
+        match crate::cli::parse_peer_addr(addr_s) {
+            Ok(addr) => Some(crate::telegram_actor::PeerAnnounce {
+                epoch,
+                seq,
+                date: msg.message.date,
+                addr,
+            }),
+            Err(e) => {
+                warn!(text, error = %e, "ignoring malformed PTUN v2 payload");
+                None
+            }
+        }
+    }
+
+    /// Sender + staleness gate shared by both announcement classifiers:
+    /// the sender must be the peer bot (never our own echo, never a
+    /// non-bot, never a stranger), and a real `date` older than
+    /// [`MAX_ADDR_AGE_SECS`] marks the line as belonging to a previous run
+    /// whose NAT mapping is gone. A missing date (0 — synthetic test
+    /// messages) is treated as "unknown age" and accepted rather than
+    /// deadlocking the exchange.
+    fn peer_sender_is_fresh(&self, msg: &UpdateMessage, own_id: i64) -> bool {
         // Only trust the payload from the *peer* bot, never our own echo.
-        let from = msg.message.from.as_ref()?;
+        let Some(from) = msg.message.from.as_ref() else {
+            return false;
+        };
         if from.id == own_id || !from.is_bot {
             debug!("ignoring non-peer message in the signaling chat");
-            return None;
+            return false;
         }
         if from.id != self.peer_bot_id {
             warn!(
                 sender = from.id,
                 "ignoring PTUN message from unexpected sender"
             );
-            return None;
+            return false;
         }
-        // Reject announcements older than MAX_ADDR_AGE_SECS: the NAT mapping
-        // behind that address is almost certainly gone, and acting on it
-        // would only burn the whole punch timeout. `date` is unix seconds
-        // (Telegram server time); a missing date (0) is treated as "unknown"
-        // and accepted rather than deadlocking the exchange.
         if msg.message.date > 0 {
             let age = now_secs() - msg.message.date;
             if age > MAX_ADDR_AGE_SECS {
@@ -552,16 +702,52 @@ impl Telegram {
                     age_secs = age,
                     "ignoring stale PTUN announcement (older than {MAX_ADDR_AGE_SECS}s)"
                 );
-                return None;
+                return false;
             }
         }
-        match crate::cli::parse_peer_addr(body) {
-            Ok(addr) => Some(addr),
-            Err(e) => {
-                warn!(text, error = %e, "ignoring malformed PTUN payload");
-                None
+        true
+    }
+
+    /// Test-only view of the legacy classifier (address only), mirroring the
+    /// strip-prefix logic of [`classify_announce`](Self::classify_announce).
+    #[cfg(test)]
+    fn classify(&self, msg: &UpdateMessage, own_id: i64) -> Option<SocketAddr> {
+        self.classify_announce(msg, own_id).map(|a| a.addr)
+    }
+
+    /// Drain the pending update backlog and return the cursor to start from
+    /// (one past the highest drained `update_id`; 0 when the queue was
+    /// already empty).
+    ///
+    /// `getUpdates` re-delivers every *unacknowledged* update to a fresh
+    /// consumer — starting the watcher at offset 0 would feed it `PTUN`
+    /// lines from before this run (old addresses from a previous session,
+    /// still inside the per-line staleness gate) and let them clobber the
+    /// peer-address registry. Draining skips them; anything genuinely new
+    /// still arrives afterwards with a higher `update_id`. Bounded to a few
+    /// rounds so a pathological queue can't stall startup.
+    pub(crate) async fn drain_backlog(&self) -> anyhow::Result<i64> {
+        const MAX_ROUNDS: usize = 5;
+        let mut cursor = 0i64;
+        for _ in 0..MAX_ROUNDS {
+            let msgs = self.fetch_updates(cursor, 0).await?;
+            if msgs.is_empty() {
+                break;
             }
+            let mut next = cursor;
+            for m in &msgs {
+                if m.update_id + 1 > next {
+                    next = m.update_id + 1;
+                }
+            }
+            if next == cursor {
+                // No progress (shouldn't happen with monotonic ids) — stop
+                // rather than spin.
+                break;
+            }
+            cursor = next;
         }
+        Ok(cursor)
     }
 
     /// Long-poll `getUpdates` with an explicit offset (one past the highest
@@ -689,6 +875,8 @@ mod tests {
             token: "test-token".into(),
             peer_bot_id,
             own_bot_id: Some(1001),
+            boot_epoch: 77,
+            announce_seq: std::sync::atomic::AtomicU32::new(0),
         }
     }
 
@@ -712,6 +900,96 @@ mod tests {
         let own = "1.2.3.4:1234".parse::<SocketAddr>().unwrap();
         let line = format!("{PAYLOAD_PREFIX}{own}");
         assert_eq!(line, "PTUN v1 1.2.3.4:1234");
+        let v2 = format!("{PAYLOAD_V2_PREFIX}77 3 {own}");
+        assert_eq!(v2, "PTUN v2 77 3 1.2.3.4:1234");
+    }
+
+    // ---- PTUN v2 (ordered announcements) ---------------------------------
+
+    #[test]
+    fn classify_v2_accepts_peer_line() {
+        let tg = tg_for_test(9001);
+        let m = msg(9001, true, "PTUN v2 77 3 10.1.2.3:4321");
+        let ann = tg.classify_announce_v2(&m, 1001).expect("v2 line accepted");
+        assert_eq!(ann.epoch, 77);
+        assert_eq!(ann.seq, 3);
+        assert_eq!(ann.date, 0); // dateless test message — unknown age
+        assert_eq!(ann.addr, "10.1.2.3:4321".parse().unwrap());
+    }
+
+    #[test]
+    fn classify_v2_rejects_malformed_and_reserved() {
+        let tg = tg_for_test(9001);
+        // Bad shape: missing fields / trailing junk.
+        assert!(
+            tg.classify_announce_v2(&msg(9001, true, "PTUN v2 77 3"), 1001)
+                .is_none()
+        );
+        // Trailing junk (4 tokens — the address must be the last field).
+        assert!(
+            tg.classify_announce_v2(&msg(9001, true, "PTUN v2 77 3 1.2.3.4:5 extra"), 1001)
+                .is_none()
+        );
+        // Non-numeric epoch/seq.
+        assert!(
+            tg.classify_announce_v2(&msg(9001, true, "PTUN v2 xx 3 1.2.3.4:5"), 1001)
+                .is_none()
+        );
+        // Epoch 0 is the legacy sentinel — a v2 line may not claim it.
+        assert!(
+            tg.classify_announce_v2(&msg(9001, true, "PTUN v2 0 1 1.2.3.4:5"), 1001)
+                .is_none()
+        );
+        // Bad address.
+        assert!(
+            tg.classify_announce_v2(&msg(9001, true, "PTUN v2 77 1 nope"), 1001)
+                .is_none()
+        );
+        // Own echo / stranger sender.
+        assert!(
+            tg.classify_announce_v2(&msg(1001, true, "PTUN v2 77 1 1.2.3.4:5"), 1001)
+                .is_none()
+        );
+        assert!(
+            tg.classify_announce_v2(&msg(7777, true, "PTUN v2 77 1 1.2.3.4:5"), 1001)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn classify_v2_rejects_stale_line() {
+        let tg = tg_for_test(9001);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let m = msg_at(9001, true, "PTUN v2 77 1 10.1.2.3:4321", now - 3600);
+        assert!(tg.classify_announce_v2(&m, 1001).is_none());
+    }
+
+    #[test]
+    fn classify_v1_legacy_still_accepted() {
+        let tg = tg_for_test(9001);
+        let m = msg(9001, true, "PTUN v1 10.1.2.3:4321");
+        let ann = tg
+            .classify_announce(&m, 1001)
+            .expect("legacy line accepted");
+        assert_eq!(ann.epoch, 0);
+        assert_eq!(ann.seq, 0);
+        assert_eq!(ann.addr, "10.1.2.3:4321".parse().unwrap());
+    }
+
+    #[test]
+    fn classify_event_routes_v2_to_announce() {
+        let tg = tg_for_test(9001);
+        let m = msg(9001, true, "PTUN v2 77 3 10.1.2.3:4321");
+        match tg.classify_event(&m, 1001, "shared-secret") {
+            Some(crate::telegram_actor::Classified::Announce(ann)) => {
+                assert_eq!(ann.epoch, 77);
+                assert_eq!(ann.seq, 3);
+            }
+            other => panic!("expected an Announce classification, got {other:?}"),
+        }
     }
 
     /// `classify` lives on `Telegram`, which needs a token to construct. Test

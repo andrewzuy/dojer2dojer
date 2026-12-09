@@ -37,6 +37,7 @@ keep_alive_interval_secs = 5
 #secret = "shared-secret"      # the shared secret for the readiness handshake
 #timeout_secs = 120            # optional; default 120
 #announce_interval_secs = 20   # optional; presence heartbeat — how often to
-                               # re-announce our PTUN v1 <ip:port> line while
+                               # re-announce our address as an ordered
+                               # PTUN v2 <epoch> <seq> <ip:port> line while
                                # running (the peer's "DHT" record of us).
                                # 0 disables the heartbeat.

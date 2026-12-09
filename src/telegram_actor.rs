@@ -20,6 +20,36 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+/// One parsed announcement line — the payload of a `PTUN v1` / `PTUN v2`
+/// message before the registry gate decides whether it is accepted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PeerAnnounce {
+    /// Run identifier of the announcing process (0 = legacy `PTUN v1` line,
+    /// which carries no ordering information).
+    pub epoch: u32,
+    /// Monotonic announcement counter within the run (0 for legacy lines).
+    pub seq: u32,
+    /// Telegram server time the message was sent (unix seconds; 0 = unknown).
+    /// The cross-run ordering key: a *delayed* line from an older run of
+    /// the peer carries an older `date`, while a genuine restart always
+    /// carries a newer one — and unlike local clocks, both sides read the
+    /// same server's time, so there is no skew to worry about.
+    pub date: i64,
+    /// The announced public address.
+    pub addr: SocketAddr,
+}
+
+/// One classified Telegram line — what the watcher acts on. Signals and
+/// role/ready lines map straight onto the event stream; announcements go
+/// through the registry gate first (see [`announce_supersedes`]).
+#[derive(Debug, Clone)]
+pub(crate) enum Classified {
+    /// A signal / readiness / role line — emitted to the event stream as-is.
+    Event(TelegramEvent),
+    /// An address announcement — gated against the peer-address registry.
+    Announce(PeerAnnounce),
+}
+
 use anyhow::Context;
 use tokio::sync::{mpsc, oneshot};
 use tracing::{debug, info, warn};
@@ -36,7 +66,9 @@ pub enum TelegramEvent {
     PeerReady,
     /// The peer sent `PTUN ROLE <client|server>` (fresh) — v1.1 role declaration.
     PeerRole(Role),
-    /// The peer announced its address (`PTUN v1 <addr>`, fresh).
+    /// The peer announced its address (`PTUN v1`/`PTUN v2 <addr>`, fresh
+    /// and accepted by the registry gate — stale or out-of-order lines are
+    /// dropped by the watcher and never reach the event stream).
     PeerAddress(SocketAddr),
     /// The peer sent `PTUN BYE` (fresh) — graceful exit.
     PeerBye,
@@ -117,10 +149,76 @@ pub struct TelegramActor {
     /// [`await_event`](Self::await_event) before anything new arrives.
     pending: VecDeque<TelegramEvent>,
     /// The watcher's cache of the peer's newest announcement — the Telegram
-    /// layer's "DHT" record. Updated by the watcher on every fresh
-    /// `PTUN v1` line, independent of who consumes the event stream, so a
+    /// layer's "DHT" record. Updated by the watcher on every accepted
+    /// announcement, independent of who consumes the event stream, so a
     /// monitor that ate the event cannot starve a later handshake.
-    peer_record: Arc<Mutex<Option<(SocketAddr, Instant)>>>,
+    peer_record: Arc<Mutex<PeerRegistry>>,
+}
+
+/// The watcher's registry entry for the peer's newest *accepted*
+/// announcement.
+#[derive(Debug, Clone, Copy)]
+struct PeerRecord {
+    epoch: u32,
+    seq: u32,
+    /// Telegram server time of the accepted message (0 = unknown).
+    date: i64,
+    addr: SocketAddr,
+    seen: Instant,
+}
+
+/// The peer-address registry: the newest accepted announcement plus a small
+/// ring of already-seen `(epoch, seq)` pairs, so a *delayed* line (a
+/// duplicate or an out-of-order redelivery — even from the peer's previous
+/// run) can never flip the record back to an outdated address.
+#[derive(Debug, Default)]
+struct PeerRegistry {
+    current: Option<PeerRecord>,
+    recent: VecDeque<(u32, u32)>,
+}
+
+/// How many `(epoch, seq)` pairs the seen-ring remembers. At the default
+/// 20 s heartbeat that is ~3 minutes of beats — comfortably longer than any
+/// realistic Telegram delivery delay.
+const SEEN_RING_CAP: usize = 8;
+
+/// Does announcement `next` supersede the registry's current record?
+///
+/// - Legacy `PTUN v1` lines (epoch 0) carry no ordering information: they
+///   are accepted while the record is also legacy or empty (last-arrival
+///   wins, exactly like before), but they never overwrite an *ordered* v2
+///   record — a downgrade could only reintroduce ordering hazards.
+/// - An ordered line already in the seen ring is a delayed duplicate /
+///   reorder — rejected.
+/// - An ordered line from a *different* epoch is a peer restart — it wins,
+///   but only when its Telegram `date` is at least as new as the record's:
+///   a *delayed* line from an older run carries an older `date` and is
+///   rejected even though its epoch differs.
+/// - Within one epoch, a strictly newer `seq` wins; an older or equal `seq`
+///   that somehow missed the ring (evicted) is still rejected.
+fn announce_supersedes(
+    current: Option<&PeerRecord>,
+    recent: &VecDeque<(u32, u32)>,
+    next: &PeerAnnounce,
+) -> bool {
+    if next.epoch == 0 {
+        // Legacy line: only meaningful against an empty/legacy record.
+        return match current {
+            None => true,
+            Some(cur) => cur.epoch == 0,
+        };
+    }
+    if recent.contains(&(next.epoch, next.seq)) {
+        return false;
+    }
+    match current {
+        None => true,
+        Some(cur) if cur.epoch == 0 => true, // v2 supersedes a legacy record
+        // A different epoch is a restart — unless the line is *older* than
+        // the record, which marks a delayed redelivery of the previous run.
+        Some(cur) if cur.epoch != next.epoch => next.date >= cur.date,
+        Some(cur) => next.seq > cur.seq,
+    }
 }
 
 impl TelegramActor {
@@ -137,7 +235,7 @@ impl TelegramActor {
         let (event_tx, events_rx) = mpsc::unbounded_channel();
         let stop = Arc::new(AtomicBool::new(false));
         let task_stop = stop.clone();
-        let peer_record = Arc::new(Mutex::new(None));
+        let peer_record = Arc::new(Mutex::new(PeerRegistry::default()));
         let heartbeat_interval = if cfg.announce_interval_secs > 0 {
             Some(Duration::from_secs(cfg.announce_interval_secs))
         } else {
@@ -163,14 +261,15 @@ impl TelegramActor {
 
     /// The peer's newest announced address, if the watcher has seen one
     /// within `max_age` — the Telegram layer's DHT lookup. The watcher
-    /// updates this on every fresh `PTUN v1` line regardless of who consumes
+    /// updates this on every accepted announcement line regardless of who consumes
     /// the event stream, so it survives events eaten by other phases.
     pub fn cached_peer_addr(&self, max_age: Duration) -> Option<SocketAddr> {
         self.peer_record
             .lock()
             .ok()?
-            .filter(|(_, seen)| seen.elapsed() < max_age)
-            .map(|(addr, _)| addr)
+            .current
+            .filter(|rec| rec.seen.elapsed() < max_age)
+            .map(|rec| rec.addr)
     }
 
     /// Hand an event back so a *later* phase can still see it. The event
@@ -193,7 +292,7 @@ impl TelegramActor {
         rx.await.context("watcher dropped the ack")?
     }
 
-    /// Announce our address (`PTUN v1 <addr>`). Awaits the send ack. The
+    /// Announce our address (`PTUN v2 <epoch> <seq> <addr>`). Awaits the send ack. The
     /// send is retried up to [`SEND_RETRIES`] times — a lost announcement
     /// stalls the peer's whole punch.
     pub async fn send_announce(&self, addr: SocketAddr) -> anyhow::Result<()> {
@@ -306,15 +405,36 @@ async fn run_watcher(
     mut cmd_rx: mpsc::UnboundedReceiver<ActorCommand>,
     event_tx: mpsc::UnboundedSender<TelegramEvent>,
     stop: Arc<AtomicBool>,
-    peer_record: Arc<Mutex<Option<(SocketAddr, Instant)>>>,
+    peer_record: Arc<Mutex<PeerRegistry>>,
     heartbeat_interval: Option<Duration>,
 ) {
     let own_id = telegram.own_bot_id().unwrap_or(0);
-    let mut cursor: i64 = 0;
+    // Skip the pending update backlog: `getUpdates` re-delivers every
+    // unacknowledged update, and those lines may predate this run (old
+    // addresses from a previous session). Draining keeps them out of the
+    // registry; on a drain failure we fall back to the old behavior and
+    // rely on the per-line staleness gates instead.
+    let mut cursor: i64 = match telegram.drain_backlog().await {
+        Ok(c) => {
+            if c > 0 {
+                info!(
+                    cursor = c,
+                    "skipped pending telegram update backlog (pre-run lines)"
+                );
+            }
+            c
+        }
+        Err(e) => {
+            warn!(error = %format!("{e:#}"), "telegram backlog drain failed — starting from the beginning");
+            0
+        }
+    };
     // Presence heartbeat state: the address to re-announce (set by an
     // Announce command with `keepalive`) and when the next beat is due.
     let mut heartbeat_addr: Option<SocketAddr> = None;
     let mut heartbeat_due: Option<Instant> = None;
+    // Consecutive getUpdates failures — drives the log escalation above.
+    let mut poll_failures = 0u32;
     loop {
         if stop.load(Ordering::Relaxed) {
             return;
@@ -356,7 +476,7 @@ async fn run_watcher(
                         let _ = ack.send(res);
                     }
                     Some(ActorCommand::Announce { addr, keepalive, ack }) => {
-                        let res = send_with_retry("PTUN v1", || {
+                        let res = send_with_retry("PTUN v2", || {
                             let telegram = &telegram;
                             async move {
                                 tokio::time::timeout(
@@ -364,7 +484,7 @@ async fn run_watcher(
                                     telegram.send_announce(addr),
                                 )
                                 .await
-                                .map_err(|_| anyhow::anyhow!("PTUN v1 send timed out"))
+                                .map_err(|_| anyhow::anyhow!("PTUN v2 send timed out"))
                                 .and_then(|r| r)
                             }
                         })
@@ -431,35 +551,109 @@ async fn run_watcher(
             result = poll => {
                 match result {
                     Ok(msgs) => {
+                        poll_failures = 0;
                         for msg in msgs {
                             if msg.update_id + 1 > cursor {
                                 cursor = msg.update_id + 1;
                             }
-                            let Some(event) = telegram.classify_event(&msg, own_id, &secret) else {
+                            let Some(classified) = telegram.classify_event(&msg, own_id, &secret) else {
                                 continue;
                             };
-                            // Keep the peer's newest announcement in the
-                            // registry — the DHT record — regardless of who
-                            // consumes the event stream.
-                            if let TelegramEvent::PeerAddress(addr) = event {
-                                let mut rec = peer_record.lock().expect("peer record mutex");
-                                let changed = rec
-                                    .as_ref()
-                                    .map(|(prev, _)| *prev != addr)
-                                    .unwrap_or(true);
-                                *rec = Some((addr, Instant::now()));
-                                if changed {
-                                    info!(%addr, "peer address record updated (telegram registry)");
+                            match classified {
+                                Classified::Event(event) => {
+                                    // A peer that said goodbye is not at its
+                                    // last announced address any more — drop
+                                    // the registry entry so the handshake
+                                    // fast path can't serve a dead record
+                                    // while the peer restarts elsewhere.
+                                    if matches!(event, TelegramEvent::PeerBye) {
+                                        let mut reg =
+                                            peer_record.lock().expect("peer record mutex");
+                                        if reg.current.take().is_some() {
+                                            info!("peer BYE — peer address record invalidated");
+                                        }
+                                    }
+                                    debug!(event = ?event, "watcher emitted event");
+                                    let _ = event_tx.send(event);
+                                }
+                                Classified::Announce(ann) => {
+                                    // Keep the peer's newest announcement in
+                                    // the registry — the DHT record — but
+                                    // only when it *supersedes* what we have:
+                                    // delayed, duplicated or reordered lines
+                                    // (even from a previous run of the peer)
+                                    // must never clobber it with an outdated
+                                    // address. Rejected lines are dropped
+                                    // silently — emitting them would let the
+                                    // supervisor re-punch toward a dead
+                                    // address.
+                                    let mut reg =
+                                        peer_record.lock().expect("peer record mutex");
+                                    if !announce_supersedes(reg.current.as_ref(), &reg.recent, &ann) {
+                                        debug!(
+                                            addr = %ann.addr,
+                                            epoch = ann.epoch,
+                                            seq = ann.seq,
+                                            "dropped stale/out-of-order peer announcement"
+                                        );
+                                        continue;
+                                    }
+                                    let changed = reg
+                                        .current
+                                        .as_ref()
+                                        .map(|rec| rec.addr != ann.addr)
+                                        .unwrap_or(true);
+                                    reg.current = Some(PeerRecord {
+                                        epoch: ann.epoch,
+                                        seq: ann.seq,
+                                        date: ann.date,
+                                        addr: ann.addr,
+                                        seen: Instant::now(),
+                                    });
+                                    reg.recent.push_back((ann.epoch, ann.seq));
+                                    if reg.recent.len() > SEEN_RING_CAP {
+                                        reg.recent.pop_front();
+                                    }
+                                    if changed {
+                                        info!(
+                                            addr = %ann.addr,
+                                            epoch = ann.epoch,
+                                            seq = ann.seq,
+                                            "peer address record updated (telegram registry)"
+                                        );
+                                    }
+                                    let _ = event_tx.send(TelegramEvent::PeerAddress(ann.addr));
                                 }
                             }
-                            debug!(event = ?event, "watcher emitted event");
-                            let _ = event_tx.send(event);
                         }
                     }
                     Err(e) => {
                         // A transient Telegram failure must never kill the
-                        // watcher — log and keep watching.
-                        warn!(error = %e, "getUpdates failed; retrying");
+                        // watcher — log and keep watching. Escalate when the
+                        // stream stays down: a permanently deaf watcher means
+                        // no signal can ever arrive again (e.g. a 409
+                        // conflict — another process is polling with this bot
+                        // token).
+                        poll_failures += 1;
+                        let chain = format!("{e:#}");
+                        if poll_failures == 1 || poll_failures.is_multiple_of(20) {
+                            if chain.contains("409") {
+                                warn!(
+                                    failures = poll_failures,
+                                    "{chain} — Telegram conflict: another process is \
+                                     polling getUpdates with this bot token; stop the \
+                                     duplicate runner, this node stays deaf until it does"
+                                );
+                            } else {
+                                warn!(
+                                    failures = poll_failures,
+                                    error = %chain,
+                                    "getUpdates failed; retrying"
+                                );
+                            }
+                        } else {
+                            debug!(failures = poll_failures, error = %chain, "getUpdates failed; retrying");
+                        }
                         tokio::time::sleep(Duration::from_millis(500)).await;
                     }
                 }
@@ -493,7 +687,7 @@ mod tests {
                 events: events_rx,
                 stop: Arc::new(AtomicBool::new(false)),
                 pending: VecDeque::new(),
-                peer_record: Arc::new(Mutex::new(None)),
+                peer_record: Arc::new(Mutex::new(PeerRegistry::default())),
             },
             event_tx,
         )
@@ -550,6 +744,144 @@ mod tests {
             actor.await_event(None, no_abort).await.unwrap(),
             TelegramEvent::PeerBye
         );
+    }
+
+    // ---- registry gate: announce_supersedes -----------------------------
+
+    fn rec(epoch: u32, seq: u32, date: i64, addr: &str) -> PeerRecord {
+        PeerRecord {
+            epoch,
+            seq,
+            date,
+            addr: addr.parse().unwrap(),
+            seen: Instant::now(),
+        }
+    }
+
+    fn ann(epoch: u32, seq: u32, date: i64, addr: &str) -> PeerAnnounce {
+        PeerAnnounce {
+            epoch,
+            seq,
+            date,
+            addr: addr.parse().unwrap(),
+        }
+    }
+
+    #[test]
+    fn gate_accepts_first_announcement() {
+        let recent = VecDeque::new();
+        assert!(announce_supersedes(
+            None,
+            &recent,
+            &ann(77, 1, 100, "1.2.3.4:1")
+        ));
+        // Legacy line into an empty registry: accepted (last-arrival wins).
+        assert!(announce_supersedes(
+            None,
+            &recent,
+            &ann(0, 0, 100, "1.2.3.4:1")
+        ));
+    }
+
+    #[test]
+    fn gate_orders_lines_within_one_epoch() {
+        let recent = VecDeque::new();
+        let cur = rec(77, 5, 100, "1.2.3.4:1");
+        // Newer seq wins (even for the same address — an ordered heartbeat).
+        assert!(announce_supersedes(
+            Some(&cur),
+            &recent,
+            &ann(77, 6, 100, "1.2.3.4:1")
+        ));
+        assert!(announce_supersedes(
+            Some(&cur),
+            &recent,
+            &ann(77, 9, 100, "9.9.9.9:2")
+        ));
+        // Older or equal seq: a delayed/reordered line — rejected.
+        assert!(!announce_supersedes(
+            Some(&cur),
+            &recent,
+            &ann(77, 4, 100, "9.9.9.9:2")
+        ));
+        assert!(!announce_supersedes(
+            Some(&cur),
+            &recent,
+            &ann(77, 5, 100, "9.9.9.9:2")
+        ));
+    }
+
+    #[test]
+    fn gate_rejects_seen_duplicates_even_after_the_ring_moved_on() {
+        let mut recent = VecDeque::new();
+        let cur = rec(77, 9, 100, "1.2.3.4:1");
+        recent.push_back((77, 8));
+        recent.push_back((77, 9));
+        // A delayed redelivery of (77, 8): not newer than the record anyway,
+        // and the seen ring confirms it.
+        assert!(!announce_supersedes(
+            Some(&cur),
+            &recent,
+            &ann(77, 8, 100, "9.9.9.9:2")
+        ));
+    }
+
+    #[test]
+    fn gate_lets_a_restarted_peer_win() {
+        let recent = VecDeque::new();
+        let cur = rec(77, 9, 100, "1.2.3.4:1");
+        // A fresh run of the peer (new epoch, newer Telegram date) supersedes
+        // the old record — that is exactly the peer-restart case.
+        assert!(announce_supersedes(
+            Some(&cur),
+            &recent,
+            &ann(78, 1, 150, "5.6.7.8:3")
+        ));
+        // Same second also counts (>=): ordering within a second is moot.
+        assert!(announce_supersedes(
+            Some(&cur),
+            &recent,
+            &ann(78, 1, 100, "5.6.7.8:3")
+        ));
+    }
+
+    #[test]
+    fn gate_rejects_a_delayed_line_from_an_older_run() {
+        let recent = VecDeque::new();
+        let cur = rec(77, 1, 200, "1.2.3.4:1");
+        // A *delayed* redelivery of the previous run: different epoch, but
+        // its Telegram date is older than the record's — it must not flip
+        // the registry back to an outdated address.
+        assert!(!announce_supersedes(
+            Some(&cur),
+            &recent,
+            &ann(76, 9, 150, "9.9.9.9:2")
+        ));
+    }
+
+    #[test]
+    fn gate_protects_ordered_records_from_legacy_lines() {
+        let recent = VecDeque::new();
+        let cur = rec(77, 9, 100, "1.2.3.4:1");
+        // A legacy line must never clobber an ordered record.
+        assert!(!announce_supersedes(
+            Some(&cur),
+            &recent,
+            &ann(0, 0, 100, "9.9.9.9:2")
+        ));
+        // Legacy vs legacy keeps the old last-arrival-wins behavior.
+        let legacy = rec(0, 0, 100, "1.2.3.4:1");
+        assert!(announce_supersedes(
+            Some(&legacy),
+            &recent,
+            &ann(0, 0, 100, "9.9.9.9:2")
+        ));
+        // A v2 line supersedes a legacy record.
+        assert!(announce_supersedes(
+            Some(&legacy),
+            &recent,
+            &ann(77, 1, 100, "9.9.9.9:2")
+        ));
     }
 
     #[test]

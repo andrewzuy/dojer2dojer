@@ -114,11 +114,15 @@ and goes straight to STUN.
 When a usable `[telegram]` table is configured, the two sides exchange
 addresses automatically — **no copy/paste**:
 
-1. Each bot announces its public address as `PTUN v1 <ip:port>` to the peer
-   bot.
+1. Each bot announces its public address as an ordered `PTUN v2 <epoch>
+   <seq> <ip:port>` line to the peer bot (`epoch` identifies the run of the
+   process, `seq` counts announcements within it).
 2. Each side waits for the peer's announcement (bounded by `timeout_secs`,
-   default 120 s). A stale line older than 10 minutes is ignored, and the
-   own-echo is dropped, so nothing re-processed or replayed is accepted.
+   default 120 s). A stale line older than 10 minutes is ignored, the
+   own-echo is dropped, and a delayed or out-of-order line (older `seq`,
+   or an older run's `epoch` with an older Telegram `date`) can never
+   clobber the newest announcement — so nothing re-processed or replayed is
+   accepted.
 3. If the timeout fires or Telegram is unreachable, the app logs the reason
    and drops back to the **manual prompt** (type the peer's address).
 
@@ -415,16 +419,29 @@ capability. Each side's bot DMs the other side's bot:
 
 - `PTUN READY <secret>` at startup (before STUN) — proves the peer bot is up
 - `PTUN ROLE <client|server>` — declares the role, cross-checked by the peer
-- `PTUN v1 <ip:port>` — the public address, sent after STUN **and re-sent
-  every `[telegram].announce_interval_secs`** — a presence heartbeat
+- `PTUN v2 <epoch> <seq> <ip:port>` — the public address, sent after STUN
+  **and re-sent every `[telegram].announce_interval_secs`** — a presence
+  heartbeat. `epoch` is a random per-run id and `seq` counts announcements
+  within the run, so every announcement is individually orderable (legacy
+  `PTUN v1` peers are still understood).
 
 The channel doubles as a **private presence registry** (a one-entry "DHT"):
 each side keeps the peer's newest announcement and re-announces its own on a
 heartbeat, so the two machines converge on each other's *current* address
 even when a NAT rebind or a new DHCP lease moves it. Concretely:
 
-- the watcher caches every fresh `PTUN v1` line — a handshake that finds a
-  recent cache entry skips the READY wait ("DHT lookup" fast path);
+- the watcher caches every *accepted* announcement line — a handshake that
+  finds a recent cache entry skips the READY wait ("DHT lookup" fast path);
+- the registry gate drops delayed, duplicated and reordered lines (older
+  `seq`, a seen `(epoch, seq)`, or an older run's `epoch` with an older
+  Telegram `date`), and a `PTUN BYE` invalidates the cached record at once —
+  a restarted peer is never approached through its dead address;
+- the watcher **drains the pending update backlog at startup**, so lines
+  queued before this run (old addresses from a previous session) are never
+  consumed as fresh;
+- the QUIC handshake watches the Telegram stream too — a peer BYE or a
+  changed peer address ends the wait immediately instead of burning the
+  whole quinn timeout toward a dead target;
 - no negotiation phase stalls: the READY handshake re-sends every 10 s,
   the address wait re-announces every 10 s, and STUN retries within the
   attempt — nothing gives up on a single lost line;
@@ -484,7 +501,7 @@ is already queued. This implementation prevents both:
   a peer that started *after* the first send still sees it.
 - It **ignores its own echoes** (messages whose `from.id` is its own bot
   id), so the reply it receives isn't treated as a new peer.
-- It only accepts a `PTUN v1` payload from the **specific peer bot id**
+- It only accepts a `PTUN` payload from the **specific peer bot id**
   configured; messages from any other sender are discarded.
 - It **rejects stale announcements by message date.** A `PTUN` line left over
   from a previous run would otherwise be accepted as a peer address whose NAT
@@ -493,9 +510,19 @@ is already queued. This implementation prevents both:
   accepts peer lines whose Telegram `date` is younger than 10 minutes —
   anything older is ignored, and a *fresh* announcement from a peer that
   started before us is still accepted.
+- It **drains the update backlog at startup.** `getUpdates` re-delivers every
+  unacknowledged update to a fresh consumer; consuming that backlog would
+  feed the registry `PTUN` lines from before this run. The watcher skips
+  them instead, so only lines that arrive *after* startup can move the
+  registry.
+- It **orders announcements** (`PTUN v2 <epoch> <seq> …`): a delayed or
+  reordered delivery — even one replayed from the peer's *previous* run —
+  is rejected by the registry gate instead of flipping the cached address
+  back to an outdated one, and a peer BYE clears the cache immediately.
 
-The payload format is `PTUN v1 <ip:port>`; anything not matching that prefix
-is ignored. **Roles are not negotiated over Telegram** — you pick yours at
+The payload format is `PTUN v2 <epoch> <seq> <ip:port>` (legacy `PTUN v1
+<ip:port>` is still accepted from older peers); anything not matching those
+prefixes is ignored. **Roles are not negotiated over Telegram** — you pick yours at
 setup, and the peer's `PTUN ROLE` line is cross-checked against it. A conflict
 (both sides picked the same role, which can never tunnel) is fatal at startup:
 the app refuses to proceed rather than burn a punch cycle and fail silently.
@@ -520,7 +547,7 @@ typing a key name wrong won't error out, so copy the shipped sample.
 | `[telegram].peer_bot_id` | `i64` | unset | The **peer bot's** numeric id — the `chat_id` its `PTUN` messages are sent to. |
 | `[telegram].secret` | `string` | unset | The shared secret for the readiness handshake (`PTUN READY`). Both sides must use the same value; without it the table is treated as unusable and the exchange falls back to manual. |
 | `[telegram].timeout_secs` | `u64` | `120` | How long to wait for the peer bot's address before falling back to the manual prompt. |
-| `[telegram].announce_interval_secs` | `u64` | `20` | How often to re-announce our `PTUN v1 <ip:port>` line while running — the presence heartbeat that keeps the peer's cached record of our address current (the Telegram layer's "DHT" beat). `0` disables the heartbeat. |
+| `[telegram].announce_interval_secs` | `u64` | `20` | How often to re-announce our address (`PTUN v2 <epoch> <seq> <ip:port>`) while running — the presence heartbeat that keeps the peer's cached record of our address current (the Telegram layer's "DHT" beat). `0` disables the heartbeat. |
 
 The shipped sample `config.toml` (in the repo root) has the `role` key,
 both side keys, and the `[telegram]` table commented out with instructions;
@@ -696,8 +723,9 @@ Read this before using it anywhere sensitive.
   LAN can't reach the tunnel port directly.
 - **Secrets travel only in the exchange path** — the shared secret used in the
   readiness handshake is a config value, and only the two bot-to-bot channels
-  see it; the public address travels as a `PTUN v1` line whose payload is
-  just `ip:port`. The rest of the exchange carries no keys.
+  see it; the public address travels as a `PTUN v2` line whose payload is
+  just an epoch, a counter and an `ip:port`. The rest of the exchange
+  carries no keys.
 - **Planned hardening:** certificate fingerprint pinning (a shared
   out-of-band secret checked automatically). Until that lands, treat this as
   a tunnel between two *known, mutually trusted* peers — like an ad-hoc SSH

@@ -10,7 +10,7 @@
 #   1. bring-up:   client + server negotiate (READY handshake -> STUN ->
 #                  announce -> punch -> QUIC) and the tunnel comes up;
 #   2. echo #1:    a line through the client's TCP port comes back;
-#   3. heartbeat:  the presence beat re-announces PTUN v1 every few seconds
+#   3. heartbeat:  the presence beat re-announces PTUN v2 every few seconds
 #                  and the tunnel SURVIVES the duplicates (regression: it
 #                  used to re-negotiate on every PeerAddress event);
 #   4. restart:    kill the server, restart it (new ephemeral port -> new
@@ -155,9 +155,9 @@ print(f"PASS 2: echo ok ({got})")
 EOF
 
 echo "== phase 3: presence heartbeat + tunnel survival"
-BEATS_BEFORE=$(grep -c "PTUN v1" "$DRILL/relay.log" || true)
+BEATS_BEFORE=$(grep -c "PTUN v2" "$DRILL/relay.log" || true)
 sleep 13
-BEATS_AFTER=$(grep -c "PTUN v1" "$DRILL/relay.log" || true)
+BEATS_AFTER=$(grep -c "PTUN v2" "$DRILL/relay.log" || true)
 NEW_BEATS=$((BEATS_AFTER - BEATS_BEFORE))
 if [ "$NEW_BEATS" -ge 3 ]; then
   echo "PASS 3a: $NEW_BEATS heartbeat announcements relayed in 13s"

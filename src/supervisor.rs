@@ -21,11 +21,17 @@
 //!   the same cadence, and a punch failure (or a changed peer address) goes
 //!   back through the supervisor's retry loop — nothing aborts the run on a
 //!   transient failure any more.
+//! - No deaf phases: the QUIC handshake watches the Telegram stream too — a
+//!   peer BYE ends the wait, and a *changed* peer address on the connecting
+//!   side re-negotiates immediately instead of burning the whole quinn
+//!   timeout toward a dead target.
 //! - The Telegram layer acts as a private presence registry (a "DHT"): each
-//!   side heartbeats its `PTUN v1 <ip:port>` line, the watcher caches the
-//!   peer's newest announcement, and the handshake takes a fast path off
-//!   that cache — so a peer whose IP changed is re-negotiated toward its
-//!   new address without a full re-exchange.
+//!   side heartbeats its ordered `PTUN v2 <epoch> <seq> <ip:port>` line, the
+//!   watcher caches the peer's newest *accepted* announcement (delayed,
+//!   reordered and replayed lines are dropped, and a peer BYE invalidates
+//!   the record), and the handshake takes a fast path off that cache — so a
+//!   peer whose IP changed is re-negotiated toward its new address without
+//!   a full re-exchange.
 //!
 //! Exits only on:
 //! - user abort (q / Esc / Ctrl-C) — clean exit,
@@ -444,20 +450,29 @@ async fn run_attempt(
         endpoint.set_default_client_config(quic::build_client_config(keep_alive)?);
     }
 
-    // 7. Establish the connection.
+    // 7. Establish the connection — while the handshake runs, the Telegram
+    //    stream stays watched: a phase that sits in accept/connect must not
+    //    go deaf to the peer's signals (the peer may be gone, or re-announcing
+    //    a new address while we burn the whole quinn timeout toward a dead
+    //    pairing).
+    //    - `PeerBye` ends the wait: the peer is gone.
+    //    - a peer address *change* ends the wait on both sides: the peer
+    //      rebound or restarted, so the pairing in flight is dead —
+    //      re-negotiating now beats a dead timeout. The seen address tracks
+    //      the newest announcement so a repeated heartbeat never trips it.
+    //    - any other liveness line (READY / ROLE / same-address heartbeat /
+    //      RENEGOTIATE) just confirms the peer is there — keep waiting.
     ui.emit(TuiEvent::Phase(Phase::Quic, PhaseStatus::Done));
-    let conn = match setup.role {
+    let mut handshake: std::pin::Pin<
+        Box<dyn std::future::Future<Output = anyhow::Result<quinn::Connection>> + Send>,
+    > = match setup.role {
         Role::Server => {
             let Setting::Server(target) = setup.setting else {
                 unreachable!("server setup always carries a target");
             };
             ui.emit(TuiEvent::Target(target.to_string()));
             info!("waiting for the peer's QUIC connection…");
-            tokio::select! {
-                r = quic::accept(&endpoint)
-                    .instrument(tracing::info_span!("quic_handshake")) => r,
-                _ = wait_aborted(ui) => Err(anyhow::anyhow!("aborted by the user")),
-            }
+            Box::pin(quic::accept(&endpoint).instrument(tracing::info_span!("quic_handshake")))
         }
         Role::Client => {
             let Setting::Client(port) = setup.setting else {
@@ -465,13 +480,63 @@ async fn run_attempt(
             };
             ui.emit(TuiEvent::LocalPort(port));
             info!("initiating QUIC connection to peer…");
-            tokio::select! {
-                // The address the punch actually succeeded toward — a
-                // re-target during the punch may have moved it.
-                r = quic::connect(&endpoint, punch_target)
-                    .instrument(tracing::info_span!("quic_handshake")) => r,
-                _ = wait_aborted(ui) => Err(anyhow::anyhow!("aborted by the user")),
-            }
+            // The address the punch actually succeeded toward — a re-target
+            // during the punch may have moved it.
+            Box::pin(
+                quic::connect(&endpoint, punch_target)
+                    .instrument(tracing::info_span!("quic_handshake")),
+            )
+        }
+    };
+    // The newest peer address seen during this attempt — the reference a
+    // change is measured against (a repeated heartbeat must not trip it).
+    // Seeded with the address the punch actually succeeded toward: a
+    // re-target during the punch may have moved it.
+    let mut seen_peer_addr = punch_target;
+    let conn = loop {
+        tokio::select! {
+            r = handshake.as_mut() => break r,
+            sig = wait_signal(actor, ui) => match sig {
+                None => break Err(anyhow::anyhow!("aborted by the user")),
+                Some(TelegramEvent::PeerBye) => {
+                    break Err(anyhow::anyhow!("peer went away during the QUIC handshake"))
+                }
+                Some(TelegramEvent::PeerAddress(new)) if new != seen_peer_addr => {
+                    // The peer rebound or restarted: the pairing in flight
+                    // (our punch target / the address it punches toward) is
+                    // dead — re-negotiate toward the fresh evidence instead
+                    // of burning the whole quinn timeout.
+                    info!(
+                        old = %seen_peer_addr,
+                        new = %new,
+                        "peer address changed during the QUIC handshake — re-negotiating"
+                    );
+                    // Drop the pushed-back copy so the next attempt does not
+                    // replay it instantly.
+                    if let Some(a) = actor.as_mut() {
+                        a.drain_liveness();
+                    }
+                    break Err(anyhow::anyhow!(
+                        "peer address changed during the QUIC handshake ({seen_peer_addr} → {new})"
+                    ));
+                }
+                Some(TelegramEvent::PeerAddress(new)) => {
+                    // Same-address heartbeat (or the first sighting of an
+                    // address we punch toward) — liveness confirmation.
+                    seen_peer_addr = new;
+                    if let Some(a) = actor.as_mut() {
+                        a.drain_liveness();
+                    }
+                }
+                Some(_) => {
+                    // Liveness confirmation — keep waiting, but drop any
+                    // pushed-back copy so the loop does not spin on replays.
+                    if let Some(a) = actor.as_mut() {
+                        a.drain_liveness();
+                    }
+                }
+            },
+            _ = wait_aborted(ui) => break Err(anyhow::anyhow!("aborted by the user")),
         }
     };
 
@@ -544,6 +609,11 @@ async fn run_attempt(
                         new = %new,
                         "peer address changed while the tunnel was up — re-establishing"
                     );
+                    // Drop the pushed-back copy so the next attempt does not
+                    // replay the (now handled) address event instantly.
+                    if let Some(a) = actor.as_mut() {
+                        a.drain_liveness();
+                    }
                     break AttemptOutcome::Retry(format!(
                         "peer address changed {peer_addr} → {new}"
                     ));
@@ -572,7 +642,9 @@ async fn run_attempt(
     };
     let tunnel_up_for = started.elapsed();
 
-    // Drop the endpoint so the socket is released for the next attempt.
+    // Release the (finished) handshake future so the endpoint borrow ends,
+    // then drop the endpoint so the socket is released for the next attempt.
+    drop(handshake);
     drop(endpoint);
     Ok(AttemptReport {
         outcome,
