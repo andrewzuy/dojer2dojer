@@ -12,25 +12,24 @@
 //! `--no-tui` is not given. When the TUI is off, the plain `tracing` log path
 //! runs exactly as before — there is no regression.
 //!
-//! **Interactive prompt (the address-exchange fallback).** The TUI owns the
+//! **Interactive prompt (the manual address exchange).** The TUI owns the
 //! terminal in raw mode, so a plain `read_line` from the pipeline would eat
 //! raw bytes and the prompt would never appear. Instead the pipeline emits
 //! [`TuiEvent::Prompt`]; the render loop switches to an inline line editor
 //! (the UI keeps rendering, the user's input is visible at the bottom) and
-//! replies with a [`PromptOutcome`]: the submitted line, a mode toggle (the
-//! `t` key switches manual ⇄ Telegram), or an abort (`q`/Esc/Ctrl-C).
+//! replies with a [`PromptOutcome`]: the submitted line or an abort
+//! (`q`/Esc/Ctrl-C).
 //!
 //! **The S1 setup screen.** Startup setup is a real screen, not a prompt: the
 //! pipeline emits [`TuiEvent::Setup`] carrying the [`SetupForm`], the render
-//! loop switches to a dedicated screen (role picker → setting field → channel
-//! badge), runs its own key loop, and replies with [`SetupOutcome`] — a
-//! validated [`ValidatedSetup`] or an abort. The screen re-renders on every
-//! keystroke; the pipeline is blocked on the reply, which is fine — no
-//! network I/O happens while the operator is setting things up.
+//! loop switches to a dedicated screen (role picker → setting field), runs
+//! its own key loop, and replies with [`SetupOutcome`] — a validated
+//! [`ValidatedSetup`] or an abort. The screen re-renders on every keystroke;
+//! the pipeline is blocked on the reply, which is fine — no network I/O
+//! happens while the operator is setting things up.
 //!
 //! **Keyboard.** Outside a prompt: `q`/Esc/Ctrl-C aborts the whole run (a
-//! shared flag tells the pipeline to stop), and `t` switches the
-//! address-exchange mode when a Telegram channel is configured.
+//! shared flag tells the pipeline to stop).
 
 use std::io::Write;
 use std::sync::mpsc;
@@ -79,7 +78,7 @@ pub enum TuiEvent {
     Error(String),
     /// The pipeline needs a line of text from the user. The render loop
     /// switches to the inline prompt editor and replies with the outcome on
-    /// `reply_tx` (a submitted line, a mode toggle, or an abort).
+    /// `reply_tx` (a submitted line or an abort).
     Prompt {
         prompt: String,
         reply_tx: mpsc::Sender<PromptOutcome>,
@@ -91,11 +90,6 @@ pub enum TuiEvent {
         form: crate::tui_state::SetupForm,
         reply_tx: mpsc::Sender<SetupOutcome>,
     },
-    /// The peer declared its own role over the Telegram READY handshake.
-    PeerRole(String),
-    /// A working Telegram channel exists (or not) — the render loop shows or
-    /// hides the `[t]` mode-toggle hint accordingly.
-    TelegramChannel(bool),
     /// The supervisor started a new attempt: per-attempt state is reset and
     /// the event log records it (logs survive across attempts).
     RetryBegin { attempt: u32 },
@@ -119,8 +113,6 @@ pub enum TuiEvent {
 pub enum PromptOutcome {
     /// The user submitted a line (may be empty; the caller validates).
     Line(String),
-    /// The user pressed `t` to switch the address-exchange mode.
-    ModeToggled,
     /// The user aborted the prompt (`q` / Esc / Ctrl-C).
     Aborted,
     /// stdin was closed (EOF; the non-TUI path only).
@@ -178,10 +170,10 @@ impl TuiHandle {
     }
 
     pub fn emit(&self, ev: TuiEvent) {
-        // Mirror high-level pipeline events into the Telegram debug buffer too:
+        // Mirror high-level pipeline events into the debug-log buffer too:
         // the raw tracing lines (see debug_log) show the details, while these
         // coarse lines show the story — so the debug window is a complete
-        // timeline of the run, not just of the telegram module.
+        // timeline of the run.
         if let TuiEvent::Log(level, msg) = &ev {
             let tag = match level {
                 LogLevel::Debug => "D",
@@ -214,12 +206,12 @@ impl TuiHandle {
         (self.mode.clone(), self.aborted.clone())
     }
 
-    /// The current address-exchange mode (manual or Telegram).
+    /// The current address-exchange mode (manual or DHT).
     pub fn exchange_mode(&self) -> ExchangeMode {
         ExchangeMode::from_bits(self.mode.load(std::sync::atomic::Ordering::Relaxed))
     }
 
-    /// Set the exchange mode (also used when the user presses `t`).
+    /// Set the exchange mode (resolved once at startup, before the run).
     pub fn set_exchange_mode(&self, mode: ExchangeMode) {
         self.mode
             .store(mode.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -227,25 +219,20 @@ impl TuiHandle {
 
     /// Whether the user has asked to abort (pressed `q`/Esc/Ctrl-C outside a
     /// prompt). The pipeline checks this between phases and at the end of
-    /// every Telegram polling iteration so the run actually stops.
+    /// every exchange polling iteration so the run actually stops.
     pub fn aborted(&self) -> bool {
         self.aborted.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Ask the user for the startup setup (role + setting + channel) — the
-    /// S1 setup screen. The render loop takes over the terminal, runs the form
-    /// key loop, and replies with the outcome.
+    /// Ask the user for the startup setup (role + setting) — the S1 setup
+    /// screen. The render loop takes over the terminal, runs the form key
+    /// loop, and replies with the outcome.
     ///
     /// Returns `None` when the TUI is disabled (callers fall back to the plain
     /// stdin path) or when the render loop dropped the reply channel.
     pub fn ask_setup(&self, form: crate::tui_state::SetupForm) -> Option<SetupOutcome> {
         let tx = self.tx.as_ref()?;
         let (reply_tx, reply_rx) = mpsc::channel();
-        // Reflect the form's initial channel so the pre-submit footer and the
-        // render loop's `state.exchange_mode` agree with what the operator is
-        // about to confirm.
-        self.mode
-            .store(form.channel.to_bits(), std::sync::atomic::Ordering::Relaxed);
         tx.send(TuiEvent::Setup { form, reply_tx }).ok()?;
         reply_rx.recv().ok()
     }
@@ -377,19 +364,6 @@ pub fn apply_event(state: &mut TuiState, ev: TuiEvent) {
             state.push_log(LogLevel::Info, format!("role selected: {r}"));
             state.selected_role = Some(r);
         }
-        TuiEvent::TelegramChannel(available) => {
-            state.telegram_available = available;
-            if available {
-                state.push_log(
-                    LogLevel::Info,
-                    "telegram channel ready — press [t] to switch address-exchange mode".into(),
-                );
-            }
-        }
-        TuiEvent::PeerRole(r) => {
-            state.push_log(LogLevel::Info, format!("peer declared role: {r}"));
-            state.peer_role = Some(r);
-        }
         TuiEvent::Prompt { .. } => {}
         TuiEvent::Setup { .. } => {}
     }
@@ -399,8 +373,8 @@ pub fn apply_event(state: &mut TuiState, ev: TuiEvent) {
 /// or the user quits (`q`/Esc/Ctrl-C, which also sets `aborted` so the
 /// pipeline stops).
 ///
-/// `mode` is the shared exchange-mode flag (flipped by the `t` key); `aborted`
-/// is set when the user quits outside a prompt.
+/// `mode` is the shared exchange-mode flag (resolved once at startup, never
+/// changed at runtime); `aborted` is set when the user quits outside a prompt.
 pub fn run_render_loop(
     rx: mpsc::Receiver<TuiEvent>,
     mode: std::sync::Arc<std::sync::atomic::AtomicU8>,
@@ -446,14 +420,13 @@ fn run_loop(
             match ev {
                 TuiEvent::Prompt { prompt, reply_tx } => {
                     drop(state); // release the lock while we touch the terminal
-                    let available = terminal_state_telegram();
-                    let outcome = prompt_editor(terminal, &prompt, &mode, available);
+                    let outcome = prompt_editor(terminal, &prompt);
                     let _ = reply_tx.send(outcome);
                     state = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
                 }
                 TuiEvent::Setup { form, reply_tx } => {
                     drop(state); // release the lock while we touch the terminal
-                    let outcome = setup_screen(terminal, form, &mode);
+                    let outcome = setup_screen(terminal, form);
                     let _ = reply_tx.send(outcome);
                     state = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
                     // The screen is closed — the main rendering resumes.
@@ -492,24 +465,6 @@ fn run_loop(
                     aborted.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
                 quit = true;
-            } else if matches!(key.code, KeyCode::Char('t') | KeyCode::Char('T'))
-                && terminal_state_telegram()
-                && !terminal_state_done()
-            {
-                let cur = ExchangeMode::from_bits(mode.load(std::sync::atomic::Ordering::Relaxed));
-                let next = if cur == ExchangeMode::Telegram {
-                    ExchangeMode::Manual
-                } else {
-                    ExchangeMode::Telegram
-                };
-                mode.store(next.to_bits(), std::sync::atomic::Ordering::Relaxed);
-                let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-                s.exchange_mode = next;
-                s.push_log(
-                    LogLevel::Info,
-                    format!("address exchange mode: {}", next.as_str()),
-                );
-                debug_log::push("I", format!("address exchange mode: {}", next.as_str()));
             } else if matches!(key.code, KeyCode::Char('d') | KeyCode::Char('D')) {
                 let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
                 s.show_debug = !s.show_debug;
@@ -531,13 +486,10 @@ fn run_loop(
 /// Inline line editor used while a prompt is active. The UI keeps rendering
 /// (the input is drawn at the bottom), so the user always sees what they are
 /// typing. Keys: printable/space append, Backspace deletes, Enter submits,
-/// `t` toggles the exchange mode (when Telegram is available), `q`/Esc/Ctrl-C
-/// abort.
+/// `q`/Esc/Ctrl-C abort.
 fn prompt_editor(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     prompt: &str,
-    mode: &std::sync::Arc<std::sync::atomic::AtomicU8>,
-    telegram_available: bool,
 ) -> PromptOutcome {
     let mut input = String::new();
     let outcome = loop {
@@ -578,35 +530,15 @@ fn prompt_editor(
                 s.show_debug = !s.show_debug;
                 continue;
             }
-            KeyCode::Char('t') | KeyCode::Char('T') if telegram_available => {
-                let cur = ExchangeMode::from_bits(mode.load(std::sync::atomic::Ordering::Relaxed));
-                let next = if cur == ExchangeMode::Telegram {
-                    ExchangeMode::Manual
-                } else {
-                    ExchangeMode::Telegram
-                };
-                mode.store(next.to_bits(), std::sync::atomic::Ordering::Relaxed);
-                let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-                s.exchange_mode = next;
-                s.push_log(
-                    LogLevel::Info,
-                    format!("address exchange mode: {}", next.as_str()),
-                );
-                drop(s);
-                debug_log::push("I", format!("address exchange mode: {}", next.as_str()));
-                break PromptOutcome::ModeToggled;
-            }
             KeyCode::Char(c) if c.is_ascii_graphic() || c == ' ' => {
                 input.push(c);
             }
             _ => {}
         }
     };
-    // Clear the prompt line and reflect any mode change before the regular
-    // render resumes.
+    // Clear the prompt line before the regular render resumes.
     let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
     s.prompt = None;
-    s.exchange_mode = ExchangeMode::from_bits(mode.load(std::sync::atomic::Ordering::Relaxed));
     outcome
 }
 
@@ -619,11 +551,6 @@ static STATE_GUARD: std::sync::LazyLock<std::sync::Mutex<TuiState>> =
 fn terminal_state_done() -> bool {
     let s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
     s.done
-}
-
-fn terminal_state_telegram() -> bool {
-    let s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-    s.telegram_available
 }
 
 /// True for a Ctrl-C key event (in raw mode the terminal does not translate
@@ -699,7 +626,6 @@ fn form_key(key: &crossterm::event::KeyEvent) -> FormKey {
 fn setup_screen(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     mut form: crate::tui_state::SetupForm,
-    mode: &std::sync::Arc<std::sync::atomic::AtomicU8>,
 ) -> SetupOutcome {
     let outcome = loop {
         // Reflect the form in the shared state so the main draw (and the
@@ -723,26 +649,7 @@ fn setup_screen(
         }
         match form.apply(form_key(&key)) {
             crate::tui_state::FormKeyOutcome::Submit => match form.submit() {
-                Ok(validated) => {
-                    // Propagate the submitted channel to the shared flag and
-                    // the render state so the connection panel (which re-reads
-                    // the flag every frame) and the manual address-prompt
-                    // fallback (which reads it per iteration) see the channel
-                    // the operator confirmed — not the stale CLI default.
-                    mode.store(
-                        validated.channel.to_bits(),
-                        std::sync::atomic::Ordering::Relaxed,
-                    );
-                    {
-                        let mut s = STATE_GUARD.lock().unwrap_or_else(|p| p.into_inner());
-                        s.exchange_mode = validated.channel;
-                    }
-                    debug_log::push(
-                        "I",
-                        format!("exchange channel: {}", validated.channel.as_str()),
-                    );
-                    break SetupOutcome::Submit(validated);
-                }
+                Ok(validated) => break SetupOutcome::Submit(validated),
                 Err(err) => form.error = Some(err),
             },
             crate::tui_state::FormKeyOutcome::Abort => break SetupOutcome::Abort,
@@ -768,14 +675,6 @@ fn draw_setup_screen(
     let mut lines: Vec<Line> = Vec::new();
 
     // The role-conflict banner, if one is on the state.
-    if let Some(conflict) = state.role_conflict.as_ref() {
-        lines.push(Line::from(Span::styled(
-            format!(" ⚠ {conflict} "),
-            Style::default().yellow().bold(),
-        )));
-        lines.push(Line::from(""));
-    }
-
     // The question.
     lines.push(Line::from(Span::styled(
         " which side are you?",
@@ -849,19 +748,15 @@ fn draw_setup_screen(
     lines.push(Line::from(draft_spans));
     lines.push(Line::from(""));
 
-    // The channel badge.
-    let channel_badge = match form.channel {
-        ExchangeMode::Telegram => "telegram (default)",
+    // The exchange-mode badge (read-only: the mode comes from the CLI flags
+    // and the config, never from the TUI).
+    let channel_badge = match state.exchange_mode {
+        ExchangeMode::Dht => "dht",
         ExchangeMode::Manual => "manual",
     };
     lines.push(Line::from(vec![
         Span::styled("  exchange  ", Style::default().dim()),
         Span::styled(channel_badge.to_string(), Style::default().bold()),
-        if form.telegram_available {
-            Span::styled("  [t] toggle", Style::default().dim())
-        } else {
-            Span::raw("  (no Telegram channel)")
-        },
     ]));
     lines.push(Line::from(""));
 
@@ -1003,14 +898,14 @@ fn draw_debug_window(f: &mut Frame, area: Rect) {
     let block = Block::default()
         .borders(Borders::ALL)
         .border_style(Style::default().dark_gray())
-        .title(" telegram debug ");
+        .title(" debug log ");
     let inner = block.inner(area);
     f.render_widget(block, area);
 
     let lines = debug_log::snapshot();
     if lines.is_empty() {
         let msg = Line::from(Span::styled(
-            "  (waiting for Telegram events…)",
+            "  (waiting for log events…)",
             Style::default().dark_gray().italic(),
         ));
         f.render_widget(Paragraph::new(msg), inner);
@@ -1053,7 +948,6 @@ fn draw_phase_stepper(f: &mut Frame, area: Rect, state: &TuiState) {
         (Phase::Stun, "STUN"),
         (Phase::Exchange, "EXCHANGE"),
         (Phase::Punch, "PUNCH"),
-        (Phase::RoleCheck, "ROLE CHECK"),
         (Phase::Quic, "QUIC"),
         (Phase::Tunnel, "TUNNEL"),
     ];
@@ -1107,20 +1001,11 @@ fn draw_diagram(f: &mut Frame, area: Rect, state: &TuiState) {
                 state.selected_role.as_deref().unwrap_or("—"),
                 Style::default().cyan().bold(),
             ),
-            Span::raw(" · "),
-            Span::styled(
-                state.peer_role.as_deref().unwrap_or("—"),
-                Style::default().magenta().bold(),
-            ),
+            Span::styled(" · peer", Style::default().magenta().bold()),
         ]),
         Line::from(vec![
             Span::styled("via  ", Style::default().dim()),
             Span::raw(state.exchange_mode.as_str()),
-            if state.telegram_available {
-                Span::styled("  [t]", Style::default().dim())
-            } else {
-                Span::raw("")
-            },
         ]),
         Line::from(vec![
             Span::styled(port_label(state), Style::default().dim()),
@@ -1198,12 +1083,6 @@ fn draw_footer(f: &mut Frame, area: Rect, state: &TuiState) {
         String::from(" session ended ")
     } else if state.ready {
         String::from(" CONNECTED — traffic flowing ")
-    } else if state.telegram_available {
-        format!(
-            " [{}: {}]",
-            phase_label(state.active_phase()),
-            state.exchange_mode.as_str()
-        )
     } else {
         format!(" working on: {} ", phase_label(state.active_phase()))
     };
@@ -1214,13 +1093,7 @@ fn draw_footer(f: &mut Frame, area: Rect, state: &TuiState) {
     } else if state.ready {
         String::from(" [d] debug · [c] clear · q to tear down ")
     } else {
-        // Offer the mode toggle only while a working Telegram channel exists
-        // and the address exchange is not over.
-        if state.telegram_available && state.peer_addr.is_none() {
-            String::from(" [t] toggle mode · [d] debug · [c] clear · q to abort ")
-        } else {
-            String::from(" [d] debug · [c] clear · q to abort ")
-        }
+        String::from(" [d] debug · [c] clear · q to abort ")
     };
     let line = Line::from(vec![
         Span::styled(left, Style::default().dark_gray().italic()),
@@ -1245,7 +1118,6 @@ fn phase_label(phase: Phase) -> &'static str {
         Phase::Stun => "STUN discovery",
         Phase::Exchange => "address exchange",
         Phase::Punch => "hole punching",
-        Phase::RoleCheck => "role cross-check",
         Phase::Quic => "QUIC handshake",
         Phase::Tunnel => "tunneling",
     }

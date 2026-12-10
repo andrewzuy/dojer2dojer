@@ -16,20 +16,17 @@ pub struct Cli {
     /// Enable debug logging (RUST_LOG takes precedence if set).
     #[arg(long)]
     pub verbose: bool,
-    /// Force Telegram address-exchange mode: the bots DM each other's public
-    /// addresses automatically (requires a usable `[telegram]` config table
-    /// and Bot-to-Bot Communication Mode enabled for both bots in @BotFather).
-    /// Since v2, Telegram is the *default* when a usable table is configured
-    /// (see `--manual`); this flag only errors early on a missing table.
-    /// With the TUI you can switch back and forth with the `t` key at any
-    /// time; if the peer is not reached within the timeout the manual address
-    /// prompt is offered.
+    /// Force the BitTorrent Mainline DHT address exchange (requires a
+    /// `[dht]` config table with a `secret`). DHT is the *default* when a
+    /// usable table is configured (see `--manual`); this flag only errors
+    /// early on a missing table.
     #[arg(long)]
-    pub telegram: bool,
-    /// Force the manual "type the peer address" prompt (alias: `--no-telegram`).
-    /// Since v2, Telegram is the default exchange when a usable `[telegram]`
-    /// table is configured; this flag opts out of that default.
-    #[arg(long, visible_alias = "no-telegram")]
+    pub dht: bool,
+    /// Force the manual "type the peer address" prompt — CLI mode only (it is
+    /// a hard error together with the TUI). DHT is the default exchange when
+    /// a usable `[dht]` table is configured; this flag opts out of that
+    /// default.
+    #[arg(long)]
     pub manual: bool,
     /// This machine's role: `client` (listen on 127.0.0.1 and forward to the
     /// peer's service) or `server` (expose the local service to the peer).
@@ -48,8 +45,6 @@ pub struct Cli {
 /// Why [`prompt_peer_addr`] stopped without producing an address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PromptBail {
-    /// The user switched the address-exchange mode mid-prompt (the `t` key).
-    ModeToggled,
     /// The user aborted the prompt (q / Esc / Ctrl-C).
     Aborted,
     /// stdin was closed (EOF).
@@ -70,7 +65,6 @@ pub fn prompt_peer_addr(
     loop {
         let line = match read().map_err(|_| PromptBail::Aborted)? {
             tui::PromptOutcome::Line(line) => line,
-            tui::PromptOutcome::ModeToggled => return Err(PromptBail::ModeToggled),
             tui::PromptOutcome::Aborted => return Err(PromptBail::Aborted),
             tui::PromptOutcome::Eof => return Err(PromptBail::Eof),
         };
@@ -94,34 +88,34 @@ pub fn parse_peer_addr(input: &str) -> Result<SocketAddr, String> {
         .map_err(|e| format!("{e:?}"))
 }
 
-/// Resolve the effective address-exchange mode (v2: Telegram first).
+/// Resolve the effective address-exchange mode (DHT first).
 ///
 /// Precedence:
-/// 1. explicit `--manual` / `--no-telegram` forces manual, no matter what;
-/// 2. explicit `--telegram` requires a usable `[telegram]` table (token +
-///    peer id + secret) and is a hard error otherwise;
-/// 3. no flag: Telegram is the *default* when the table is usable, manual
+/// 1. explicit `--manual` forces manual, no matter what;
+/// 2. explicit `--dht` requires a usable `[dht]` table (the `secret`) and is
+///    a hard error otherwise;
+/// 3. no flag: DHT is the *default* when the table is usable, manual
 ///    otherwise.
 ///
-/// Pure and unit-tested; the interactive `t` toggle in the TUI overrides the
-/// result per-attempt at runtime.
+/// Pure and unit-tested. The mode never changes at runtime: the manual prompt
+/// is CLI-only and is entered only through this resolution.
 pub fn resolve_exchange_mode(cli: &Cli, cfg: &Config) -> Result<ExchangeMode, String> {
     if cli.manual {
         return Ok(ExchangeMode::Manual);
     }
-    let tg = cfg.telegram.as_ref();
-    if cli.telegram {
-        return match tg.filter(|t| t.is_complete()) {
-            Some(_) => Ok(ExchangeMode::Telegram),
+    let dht = cfg.dht.as_ref();
+    if cli.dht {
+        return match dht.filter(|d| d.is_complete()) {
+            Some(_) => Ok(ExchangeMode::Dht),
             None => Err(
-                "--telegram: no usable `[telegram]` table in the config — it needs \
-                 `token`, `peer_bot_id` and `secret` (see the sample config comments)"
+                "--dht: no usable `[dht]` table in the config — it needs a `secret` \
+                 (see the sample config comments)"
                     .to_string(),
             ),
         };
     }
-    if tg.is_some_and(|t| t.is_complete()) {
-        Ok(ExchangeMode::Telegram) // v2 default: Telegram when configured
+    if dht.is_some_and(|d| d.is_complete()) {
+        Ok(ExchangeMode::Dht) // default: DHT when configured
     } else {
         Ok(ExchangeMode::Manual)
     }
@@ -130,7 +124,7 @@ pub fn resolve_exchange_mode(cli: &Cli, cfg: &Config) -> Result<ExchangeMode, St
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::TelegramConfig;
+    use crate::config::DhtConfig;
 
     fn cli_from(args: &[&str]) -> Cli {
         Cli::parse_from(args)
@@ -145,17 +139,16 @@ mod tests {
             local_tcp_listen_port: None,
             remote_target_addr: None,
             role: None,
-            telegram: None,
+            dht: None,
         }
     }
 
-    fn complete_table() -> TelegramConfig {
-        TelegramConfig {
-            token: "123:abc".into(),
-            peer_bot_id: 987654321,
+    fn complete_table() -> DhtConfig {
+        DhtConfig {
+            secret: "my-secret".into(),
             timeout_secs: 120,
-            secret: Some("my-secret".into()),
-            announce_interval_secs: 20,
+            announce_interval_secs: 60,
+            bootstrap_nodes: vec![],
         }
     }
 
@@ -172,13 +165,13 @@ mod tests {
     }
 
     #[test]
-    fn mode_defaults_to_telegram_with_complete_table() {
+    fn mode_defaults_to_dht_with_complete_table() {
         let cli = cli_from(&["p2p-tunnel"]);
         let mut cfg = base_cfg();
-        cfg.telegram = Some(complete_table());
+        cfg.dht = Some(complete_table());
         assert_eq!(
             resolve_exchange_mode(&cli, &cfg).unwrap(),
-            ExchangeMode::Telegram
+            ExchangeMode::Dht
         );
     }
 
@@ -186,8 +179,8 @@ mod tests {
     fn mode_defaults_to_manual_with_incomplete_table() {
         let cli = cli_from(&["p2p-tunnel"]);
         let mut cfg = base_cfg();
-        cfg.telegram = Some(TelegramConfig {
-            secret: None, // missing the shared secret
+        cfg.dht = Some(DhtConfig {
+            secret: "   ".into(), // blank secret → incomplete
             ..complete_table()
         });
         assert_eq!(
@@ -197,41 +190,35 @@ mod tests {
     }
 
     #[test]
-    fn explicit_telegram_requires_table() {
-        let cli = cli_from(&["p2p-tunnel", "--telegram"]);
+    fn explicit_dht_requires_table() {
+        let cli = cli_from(&["p2p-tunnel", "--dht"]);
         let cfg = base_cfg();
         let err = resolve_exchange_mode(&cli, &cfg).unwrap_err();
         assert!(err.contains("no usable"), "{err}");
         let mut cfg = base_cfg();
-        cfg.telegram = Some(TelegramConfig {
-            secret: None,
+        cfg.dht = Some(DhtConfig {
+            secret: "  ".into(),
             ..complete_table()
         });
         assert!(resolve_exchange_mode(&cli, &cfg).is_err());
-        cfg.telegram = Some(complete_table());
+        cfg.dht = Some(complete_table());
         assert_eq!(
             resolve_exchange_mode(&cli, &cfg).unwrap(),
-            ExchangeMode::Telegram
+            ExchangeMode::Dht
         );
     }
 
     #[test]
-    fn manual_flag_wins_over_table_and_telegram_flag() {
+    fn manual_flag_wins_over_table_and_dht_flag() {
         let mut cfg = base_cfg();
-        cfg.telegram = Some(complete_table());
+        cfg.dht = Some(complete_table());
         let cli = cli_from(&["p2p-tunnel", "--manual"]);
         assert_eq!(
             resolve_exchange_mode(&cli, &cfg).unwrap(),
             ExchangeMode::Manual
         );
-        // Even alongside --telegram (explicit opt-out wins).
-        let cli = cli_from(&["p2p-tunnel", "--manual", "--telegram"]);
-        assert_eq!(
-            resolve_exchange_mode(&cli, &cfg).unwrap(),
-            ExchangeMode::Manual
-        );
-        // The visible alias works too.
-        let cli = cli_from(&["p2p-tunnel", "--no-telegram"]);
+        // Even alongside --dht (explicit opt-out wins).
+        let cli = cli_from(&["p2p-tunnel", "--manual", "--dht"]);
         assert_eq!(
             resolve_exchange_mode(&cli, &cfg).unwrap(),
             ExchangeMode::Manual

@@ -1,28 +1,28 @@
-//! Bounded, timestamped ring buffer of Telegram-path events, plus the
-//! `tracing` collector layer that feeds it.
+//! Bounded, timestamped ring buffer of DHT-path events, plus the `tracing`
+//! collector layer that feeds it.
 //!
 //! The TUI render loop paints the latest entries of this buffer inside a
-//! dedicated "telegram debug" window next to the main body. The window is
-//! the source of truth for *what is happening on the Telegram channel*:
-//! every sendMessage/getUpdates round trip, every classification of an
-//! incoming message, the handshake and the supervisor's high-level steps.
+//! dedicated "debug log" window next to the main body. The window is the
+//! source of truth for *what is happening on the DHT exchange*: every
+//! publish/lookup round trip, every bootstrap step and the supervisor's
+//! high-level steps.
 //!
 //! Two producers write to the buffer:
 //!
 //!   - the [`CollectorLayer`], a `tracing` layer that forwards every event
-//!     from the `p2p_tunnel_lib::telegram` module. This is what makes the
-//!     window a complete per-call HTTP and protocol timeline — call sites
-//!     in `telegram.rs` keep emitting their usual `debug!`/`info!`/`warn!`
-//!     and they land here automatically.
-//!   - direct [`push`] calls from the render loop (mode toggles) and from
-//!     the `TuiHandle` event mirror, which copies every `TuiEvent::Log` into
-//!     the buffer, so the supervisor's high-level steps (client init,
-//!     handshake status, address announcement, fallback) land here too.
+//!     from the `p2p_tunnel_lib::dht` module. This is what makes the window
+//!     a complete per-call protocol timeline — call sites in `dht.rs` keep
+//!     emitting their usual `debug!`/`info!`/`warn!` and they land here
+//!     automatically.
+//!   - direct [`push`] calls from the render loop and from the `TuiHandle`
+//!     event mirror, which copies every `TuiEvent::Log` into the buffer, so
+//!     the supervisor's high-level steps (node init, address announcement,
+//!     retry banners) land here too.
 //!
-//! Everything is scrubbed before it is stored: the bot API token and the
-//! shared `[telegram].secret` never appear in the window, even if a future
-//! code path logs the raw protocol line. Lines older than [`MAX_LINES`]
-//! are dropped (the newest [`MAX_LINES`] lines survive).
+//! Everything is scrubbed before it is stored: the shared `[dht].secret`
+//! never appears in the window, even if a future code path logs the raw
+//! record. Lines older than [`MAX_LINES`] are dropped (the newest
+//! [`MAX_LINES`] lines survive).
 
 use std::collections::VecDeque;
 use std::sync::{Mutex, OnceLock};
@@ -69,56 +69,15 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
     out
 }
 
-/// Scrub `value` so no credential survives it: the shared readiness secret and
-/// any `bot<digits>:<token>` span (the bot API token, also embedded in URLs we
-/// never want in a window) become placeholder markers. The scrub is applied
-/// exactly once, at buffer-push time, so no producer is allowed to forget.
+/// Scrub `value` so no credential survives it: the shared DHT secret becomes
+/// a placeholder marker. The scrub is applied exactly once, at buffer-push
+/// time, so no producer is allowed to forget.
 fn scrub_with(value: &str, secret: Option<&str>) -> String {
     let mut out = value.to_string();
     if let Some(secret) = secret
         && !secret.is_empty()
     {
         out = out.replace(secret, "[redacted-secret]");
-    }
-    scrub_token(&out)
-}
-
-/// Replace any `bot<digits>:<token>` span in `value` with
-/// `[redacted-token]`. `<digits>` is at least one digit; the token is up to
-/// 8+ `[A-Za-z0-9_-]` characters. Written by hand (no regex dependency) and
-/// UTF-8 safe: we copy one char at a time outside the token spans.
-fn scrub_token(value: &str) -> String {
-    let bytes = value.as_bytes();
-    let mut out = String::with_capacity(value.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        // `bot` followed by a digit: the shape of the bot API token.
-        if bytes[i..].starts_with(b"bot")
-            && bytes[i + 3..].first().is_some_and(|b| b.is_ascii_digit())
-        {
-            let mut j = i + 3;
-            while j < bytes.len() && bytes[j].is_ascii_digit() {
-                j += 1;
-            }
-            if bytes.get(j) == Some(&b':') {
-                let key_start = j + 1;
-                let mut k = key_start;
-                while k < bytes.len()
-                    && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_' || bytes[k] == b'-')
-                {
-                    k += 1;
-                }
-                if k - key_start >= 8 {
-                    out.push_str("[redacted-token]");
-                    i = k;
-                    continue;
-                }
-            }
-        }
-        // Not a token span: copy one UTF-8 char.
-        let len = value[i..].chars().next().unwrap().len_utf8();
-        out.push_str(&value[i..i + len]);
-        i += len;
     }
     out
 }
@@ -191,7 +150,7 @@ fn current_secret() -> Option<String> {
     slot.lock().unwrap_or_else(|p| p.into_inner()).clone()
 }
 
-/// The shared `[telegram].secret`, set once at startup. Never logged.
+/// The shared `[dht].secret`, set once at startup. Never logged.
 static SECRET: OnceLock<Mutex<Option<String>>> = OnceLock::new();
 
 /// Set the secret that `push` will redact. An empty or whitespace secret
@@ -261,9 +220,9 @@ fn tag_for(level: &tracing::Level) -> &'static str {
     }
 }
 
-/// A `tracing` layer that forwards every event from the telegram module into
-/// the shared buffer. Non-telegram events are ignored (the TUI is the single
-/// source of truth — nothing else is emitted to the console).
+/// A `tracing` layer that forwards every event from the dht module into the
+/// shared buffer. Other events are ignored (the TUI is the single source of
+/// truth — nothing else is emitted to the console).
 pub struct CollectorLayer;
 
 /// `Value::record_debug` sink: flattens the message field and any structured
@@ -309,7 +268,7 @@ fn append_field(message: &mut String, name: &str, value: String) {
 impl<S: tracing::Subscriber> Layer<S> for CollectorLayer {
     fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
         let meta = event.metadata();
-        if !meta.target().starts_with("p2p_tunnel_lib::telegram") {
+        if !meta.target().starts_with("p2p_tunnel_lib::dht") {
             return;
         }
         let tag = tag_for(meta.level());
@@ -355,21 +314,14 @@ mod tests {
     }
 
     #[test]
-    fn scrub_with_redacts_secret_and_token() {
+    fn scrub_with_redacts_secret() {
         assert_eq!(
-            scrub_with("PTUN READY hunter2-hunter2", Some("hunter2-hunter2")),
-            "PTUN READY [redacted-secret]"
+            scrub_with("announced hunter2-hunter2", Some("hunter2-hunter2")),
+            "announced [redacted-secret]"
         );
-        // The bot API token also shows up in URLs — scrub it too.
-        assert_eq!(
-            scrub_with(
-                "getMe: https://api.telegram.org/bot123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
-                None
-            ),
-            "getMe: https://api.telegram.org/[redacted-token]"
-        );
-        // Short strings that merely contain "bot" (e.g. "bolt") are untouched.
-        assert_eq!(scrub_with("boltsn", None), "boltsn");
+        // No secret configured (or an empty one) — the text is untouched.
+        assert_eq!(scrub_with("nothing to hide", None), "nothing to hide");
+        assert_eq!(scrub_with("nothing to hide", Some("")), "nothing to hide");
     }
 
     #[test]
@@ -388,7 +340,7 @@ mod tests {
     #[test]
     fn push_scrubs_and_caps() {
         // Process-wide secret is intentionally not set in tests; the secret
-        // path is covered by `scrub_with_redacts_secret_and_token` above.
+        // path is covered by `scrub_with_redacts_secret` above.
         let mut log = DebugLog::with_start(Instant::now());
         log.push(Instant::now(), "W", "  ".into());
         assert!(log.is_empty(), "blank lines must not be stored");
@@ -420,14 +372,14 @@ mod tests {
     }
 
     #[test]
-    fn collector_forwards_telegram_events_to_the_buffer() {
+    fn collector_forwards_dht_events_to_the_buffer() {
         let _guard = serial();
         init();
         let subscriber = tracing_subscriber::registry().with(CollectorLayer);
         tracing::subscriber::with_default(subscriber, || {
-            tracing::warn!(target: "p2p_tunnel_lib::telegram::test", sender = 42i64, "bad thing happened");
-            tracing::warn!(target: "p2p_tunnel_lib::tui", "not telegram — must not appear");
-            tracing::info!(target: "p2p_tunnel_lib::telegram::test", "plain message");
+            tracing::warn!(target: "p2p_tunnel_lib::dht::test", sender = 42i64, "bad thing happened");
+            tracing::warn!(target: "p2p_tunnel_lib::tui", "not dht — must not appear");
+            tracing::info!(target: "p2p_tunnel_lib::dht::test", "plain message");
         });
         let lines = snapshot();
         assert_eq!(lines.len(), 2);
@@ -444,20 +396,20 @@ mod tests {
         let _guard = serial();
         init();
         let subscriber = tracing_subscriber::registry().with(CollectorLayer);
-        let method = "getMe".to_string();
+        let method = "get_peers".to_string();
         tracing::subscriber::with_default(subscriber, || {
             tracing::debug!(
-                target: "p2p_tunnel_lib::telegram::test",
+                target: "p2p_tunnel_lib::dht::test",
                 method,
                 status = 200u16,
-                "telegram API call"
+                "dht query"
             );
         });
         let lines = snapshot();
         assert_eq!(lines.len(), 1);
         // No quoting around the bare string field.
-        assert!(lines[0].message.contains("method=getMe"));
-        assert!(!lines[0].message.contains("\"getMe\""));
+        assert!(lines[0].message.contains("method=get_peers"));
+        assert!(!lines[0].message.contains("\"get_peers\""));
         assert!(lines[0].message.contains("status=200"));
         clear();
     }
@@ -470,15 +422,13 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(CollectorLayer);
         tracing::subscriber::with_default(subscriber, || {
             tracing::warn!(
-                target: "p2p_tunnel_lib::telegram::test",
-                "failed to connect: bot123456789:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA secret hunter2-hunter2"
+                target: "p2p_tunnel_lib::dht::test",
+                "PUT announcement failed: secret hunter2-hunter2 leaked into the line"
             );
         });
         let lines = snapshot();
         assert_eq!(lines.len(), 1);
-        assert!(!lines[0].message.contains("123456789"));
         assert!(!lines[0].message.contains("hunter2-hunter2"));
-        assert!(lines[0].message.contains("[redacted-token]"));
         assert!(lines[0].message.contains("[redacted-secret]"));
         set_secret("");
         clear();

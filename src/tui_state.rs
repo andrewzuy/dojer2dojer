@@ -8,18 +8,14 @@ use std::net::SocketAddr;
 use crate::role::Role;
 use crate::tui::LogLevel;
 
-/// The seven lifecycle phases the stepper visualizes.
+/// The lifecycle phases the stepper visualizes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Phase {
-    /// Startup setup (role + setting + channel, or a forced re-selection after
-    /// a role conflict).
+    /// Startup setup (role + setting).
     Setup,
     Stun,
     Exchange,
     Punch,
-    /// The Telegram role cross-check (`PTUN READY` + `PTUN ROLE`). The phase
-    /// is `Skipped` when the run has no Telegram channel (manual mode).
-    RoleCheck,
     Quic,
     Tunnel,
 }
@@ -31,44 +27,43 @@ pub enum PhaseStatus {
     Active,
     Done,
     Error,
-    /// The phase does not apply to this run (e.g. the role cross-check in
-    /// manual mode).
+    /// The phase does not apply to this run.
     Skipped,
 }
 
 /// How the peer's public address is being resolved (the Exchange phase).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ExchangeMode {
-    /// The user types the peer's address at the prompt.
+    /// The user types the peer's address at the prompt (CLI mode only).
     #[default]
     Manual,
-    /// The Telegram bots DM each other's addresses.
-    Telegram,
+    /// The addresses are exchanged over the BitTorrent Mainline DHT.
+    Dht,
 }
 
 impl ExchangeMode {
     pub fn as_str(self) -> &'static str {
         match self {
             ExchangeMode::Manual => "manual",
-            ExchangeMode::Telegram => "telegram",
+            ExchangeMode::Dht => "dht",
         }
     }
 
     /// Wire format for the mode flag shared between the pipeline and the
     /// render loop (`AtomicU8` is not generic over enums).
     pub const MANUAL_BITS: u8 = 0;
-    pub const TELEGRAM_BITS: u8 = 1;
+    pub const DHT_BITS: u8 = 1;
 
     pub fn to_bits(self) -> u8 {
         match self {
             ExchangeMode::Manual => Self::MANUAL_BITS,
-            ExchangeMode::Telegram => Self::TELEGRAM_BITS,
+            ExchangeMode::Dht => Self::DHT_BITS,
         }
     }
 
     pub fn from_bits(b: u8) -> Self {
         match b {
-            Self::TELEGRAM_BITS => ExchangeMode::Telegram,
+            Self::DHT_BITS => ExchangeMode::Dht,
             _ => ExchangeMode::Manual,
         }
     }
@@ -111,8 +106,6 @@ pub enum ValidatedSetting {
 pub struct ValidatedSetup {
     /// The selected role.
     pub role: Role,
-    /// The address-exchange channel.
-    pub channel: ExchangeMode,
     /// The validated role-specific setting.
     pub setting: ValidatedSetting,
 }
@@ -143,8 +136,6 @@ pub enum FormKey {
 pub struct SetupForm {
     /// The selected role (`None` = not chosen yet).
     pub role: Option<Role>,
-    /// The address-exchange channel.
-    pub channel: ExchangeMode,
     /// Which field is focused.
     pub focused: SetupField,
     /// The client-facing draft (local TCP port).
@@ -154,27 +145,17 @@ pub struct SetupForm {
     /// The last validation error (shown in red on the screen), cleared on the
     /// next keystroke.
     pub error: Option<String>,
-    /// Whether a working Telegram channel exists (arms the `t` toggle).
-    pub telegram_available: bool,
 }
 
 impl SetupForm {
     /// Build the form from the caller's known-good defaults.
-    pub fn new(
-        role: Option<Role>,
-        port: Option<u16>,
-        target: Option<&str>,
-        channel: ExchangeMode,
-        telegram_available: bool,
-    ) -> Self {
+    pub fn new(role: Option<Role>, port: Option<u16>, target: Option<&str>) -> Self {
         Self {
             role,
-            channel,
             focused: SetupField::Role,
             port: port.map(|p| p.to_string()).unwrap_or_default(),
             target: target.unwrap_or_default().to_string(),
             error: None,
-            telegram_available,
         }
     }
 
@@ -270,15 +251,6 @@ impl SetupForm {
                 self.role = Some(Role::Server);
                 FormKeyOutcome::Consumed
             }
-            FormKey::Char('t') | FormKey::Char('T') => {
-                if self.telegram_available {
-                    self.channel = match self.channel {
-                        ExchangeMode::Manual => ExchangeMode::Telegram,
-                        ExchangeMode::Telegram => ExchangeMode::Manual,
-                    };
-                }
-                FormKeyOutcome::Consumed
-            }
             FormKey::Char(c) => {
                 if self.focused == SetupField::Setting
                     && self.role.is_some()
@@ -333,11 +305,7 @@ impl SetupForm {
                 }
             }
         };
-        Ok(ValidatedSetup {
-            role,
-            channel: self.channel,
-            setting,
-        })
+        Ok(ValidatedSetup { role, setting })
     }
 }
 
@@ -347,9 +315,6 @@ pub struct TuiState {
     pub phase_status: HashMap<Phase, PhaseStatus>,
     pub own_addr: Option<String>,
     pub peer_addr: Option<String>,
-    /// The peer's declared role (from the READY handshake) — `None` on the
-    /// manual path or with a legacy peer.
-    pub peer_role: Option<String>,
     pub fingerprint: Option<String>,
     pub local_port: Option<u16>,
     pub target: Option<String>,
@@ -358,20 +323,15 @@ pub struct TuiState {
     pub error: bool,
     /// The fatal error text (shown in the red banner).
     pub error_msg: Option<String>,
-    /// The most recent role-conflict message (shown on the setup screen).
-    pub role_conflict: Option<String>,
     /// The S1 setup screen's live form, while it is open.
     pub setup_form: Option<SetupForm>,
     /// The most recent event log lines (bounded to avoid unbounded growth).
     pub logs: Vec<(LogLevel, String)>,
     /// Advances on each render tick to drive the spinner.
     pub tick: u32,
-    /// The current address-exchange mode (mirrored from the shared flag the
-    /// render loop flips when the user presses `t`).
+    /// The current address-exchange mode (resolved once at startup from the
+    /// CLI flags + config — it never changes at runtime).
     pub exchange_mode: ExchangeMode,
-    /// Whether a working Telegram channel exists (drives the `t` hint and
-    /// blocks the toggle when Telegram is not configured).
-    pub telegram_available: bool,
     /// `Some((prompt text, input so far))` while an interactive prompt is
     /// active; the input line is rendered at the bottom of the screen.
     pub prompt: Option<(String, String)>,
@@ -386,7 +346,7 @@ pub struct TuiState {
     pub renegotiating: bool,
     /// The most recent re-negotiation reason (shown in the footer).
     pub renegotiating_msg: Option<String>,
-    /// Whether the Telegram debug window (right column) is visible. Defaults
+    /// Whether the debug-log window (right column) is visible. Defaults
     /// to `true`; toggled with the `d` key.
     pub show_debug: bool,
 }
@@ -397,7 +357,6 @@ impl Default for TuiState {
             phase_status: HashMap::new(),
             own_addr: None,
             peer_addr: None,
-            peer_role: None,
             fingerprint: None,
             local_port: None,
             target: None,
@@ -405,12 +364,10 @@ impl Default for TuiState {
             done: false,
             error: false,
             error_msg: None,
-            role_conflict: None,
             setup_form: None,
             logs: Vec::new(),
             tick: 0,
             exchange_mode: ExchangeMode::default(),
-            telegram_available: false,
             prompt: None,
             selected_role: None,
             attempt: None,
@@ -464,9 +421,8 @@ impl TuiState {
     }
 
     /// Reset the per-attempt fields for a new supervisor attempt. Logs, the
-    /// selected role, the Telegram availability flag, the channel, the Setup
-    /// phase status, and the role-conflict slot survive across attempts (they
-    /// belong to the app, not the attempt).
+    /// selected role, the channel, and the Setup phase status survive across
+    /// attempts (they belong to the app, not the attempt).
     pub fn reset_for_attempt(&mut self, attempt: u32) {
         let setup_status = self.status(Phase::Setup);
         self.phase_status.clear();
@@ -475,7 +431,6 @@ impl TuiState {
         }
         self.own_addr = None;
         self.peer_addr = None;
-        self.peer_role = None;
         self.fingerprint = None;
         self.local_port = None;
         self.target = None;
@@ -486,7 +441,6 @@ impl TuiState {
         self.attempt = Some(attempt);
         self.renegotiating = false;
         self.renegotiating_msg = None;
-        self.role_conflict = None;
         self.error_msg = None;
         self.setup_form = None;
     }
@@ -501,13 +455,12 @@ impl TuiState {
 }
 
 /// Canonical phase order for the stepper.
-fn phase_order() -> [Phase; 7] {
+fn phase_order() -> [Phase; 6] {
     [
         Phase::Setup,
         Phase::Stun,
         Phase::Exchange,
         Phase::Punch,
-        Phase::RoleCheck,
         Phase::Quic,
         Phase::Tunnel,
     ]
@@ -536,11 +489,11 @@ mod tests {
     #[test]
     fn skipped_phase_counts_as_non_pending() {
         let mut s = TuiState::default();
-        // A skipped role cross-check completes earlier actives like any other
+        // A skipped phase completes earlier actives like any other
         // non-Pending status.
         s.set_phase(Phase::Exchange, PhaseStatus::Active);
-        s.set_phase(Phase::RoleCheck, PhaseStatus::Skipped);
-        assert_eq!(s.status(Phase::RoleCheck), PhaseStatus::Skipped);
+        s.set_phase(Phase::Punch, PhaseStatus::Skipped);
+        assert_eq!(s.status(Phase::Punch), PhaseStatus::Skipped);
         assert_eq!(s.status(Phase::Exchange), PhaseStatus::Done);
     }
 
@@ -558,9 +511,9 @@ mod tests {
     #[test]
     fn exchange_mode_round_trips_through_bits() {
         assert_eq!(ExchangeMode::Manual.to_bits(), 0);
-        assert_eq!(ExchangeMode::Telegram.to_bits(), 1);
+        assert_eq!(ExchangeMode::Dht.to_bits(), 1);
         assert_eq!(ExchangeMode::from_bits(0), ExchangeMode::Manual);
-        assert_eq!(ExchangeMode::from_bits(1), ExchangeMode::Telegram);
+        assert_eq!(ExchangeMode::from_bits(1), ExchangeMode::Dht);
         assert_eq!(ExchangeMode::from_bits(99), ExchangeMode::Manual);
     }
 
@@ -569,20 +522,12 @@ mod tests {
         let mut s = TuiState {
             own_addr: Some("1.2.3.4:5".into()),
             peer_addr: Some("9.9.9.9:5".into()),
-            peer_role: Some("client".into()),
             fingerprint: Some("ff".into()),
             ready: true,
             done: true,
             error: true,
-            role_conflict: Some("conflict".into()),
             error_msg: Some("boom".into()),
-            setup_form: Some(SetupForm::new(
-                Some(Role::Client),
-                Some(12345),
-                None,
-                ExchangeMode::Manual,
-                false,
-            )),
+            setup_form: Some(SetupForm::new(Some(Role::Client), Some(12345), None)),
             selected_role: Some("server".into()),
             renegotiating: true,
             ..TuiState::default()
@@ -593,9 +538,9 @@ mod tests {
         s.reset_for_attempt(3);
         assert_eq!(s.attempt, Some(3));
         assert!(!s.renegotiating);
-        assert!(s.own_addr.is_none() && s.peer_addr.is_none() && s.peer_role.is_none());
+        assert!(s.own_addr.is_none() && s.peer_addr.is_none());
         assert!(!s.ready && !s.done && !s.error);
-        assert!(s.role_conflict.is_none() && s.error_msg.is_none() && s.setup_form.is_none());
+        assert!(s.error_msg.is_none() && s.setup_form.is_none());
         assert_eq!(s.status(Phase::Stun), PhaseStatus::Pending);
         // The Setup phase survives (it is app-lifetime; the operator still
         // sees the selected role on the screen).
@@ -618,8 +563,8 @@ mod tests {
     }
 
     #[test]
-    fn setup_form_submits_client_when_valid() {
-        let mut f = SetupForm::new(None, None, None, ExchangeMode::Telegram, true);
+    fn setup_form_submits_server_when_valid() {
+        let mut f = SetupForm::new(None, None, None);
         assert_eq!(f.apply(FormKey::Right), FormKeyOutcome::Consumed);
         assert_eq!(f.role, Some(Role::Server));
         let _ = f.apply(FormKey::Down);
@@ -629,7 +574,6 @@ mod tests {
         assert_eq!(f.apply(FormKey::Enter), FormKeyOutcome::Submit);
         let validated = f.submit().unwrap();
         assert_eq!(validated.role, Role::Server);
-        assert_eq!(validated.channel, ExchangeMode::Telegram);
         assert_eq!(
             validated.setting,
             ValidatedSetting::Server("10.0.0.1:22".parse().unwrap())
@@ -638,61 +582,42 @@ mod tests {
 
     #[test]
     fn setup_form_client_port_round_trip() {
-        let mut f = SetupForm::new(
-            Some(Role::Client),
-            Some(12345),
-            None,
-            ExchangeMode::Manual,
-            false,
-        );
+        let mut f = SetupForm::new(Some(Role::Client), Some(12345), None);
         assert_eq!(f.port, "12345");
         assert_eq!(f.apply(FormKey::Enter), FormKeyOutcome::Submit);
         let validated = f.submit().unwrap();
         assert_eq!(validated.setting, ValidatedSetting::Client(12345));
-        assert_eq!(validated.channel, ExchangeMode::Manual);
     }
 
     #[test]
     fn setup_form_rejects_missing_role() {
-        let f = SetupForm::new(None, Some(12345), None, ExchangeMode::Manual, false);
+        let f = SetupForm::new(None, Some(12345), None);
         let err = f.submit().unwrap_err();
         assert!(err.contains("role"));
     }
 
     #[test]
     fn setup_form_rejects_bad_port() {
-        let mut f = SetupForm::new(
-            Some(Role::Client),
-            Some(12345),
-            None,
-            ExchangeMode::Manual,
-            false,
-        );
+        let mut f = SetupForm::new(Some(Role::Client), Some(12345), None);
         f.port = "not-a-port".into();
         let err = f.submit().unwrap_err();
         assert!(err.contains("invalid port"));
 
         // Port 0 is not a valid local listen port.
-        let mut f = SetupForm::new(
-            Some(Role::Client),
-            Some(12345),
-            None,
-            ExchangeMode::Manual,
-            false,
-        );
+        let mut f = SetupForm::new(Some(Role::Client), Some(12345), None);
         f.port = "0".into();
         let err = f.submit().unwrap_err();
         assert!(err.contains("between 1 and 65535"));
 
         // Empty port.
-        let f = SetupForm::new(Some(Role::Client), None, None, ExchangeMode::Manual, false);
+        let f = SetupForm::new(Some(Role::Client), None, None);
         let err = f.submit().unwrap_err();
         assert!(err.contains("local TCP port"));
     }
 
     #[test]
     fn setup_form_rejects_bad_target_address() {
-        let mut f = SetupForm::new(Some(Role::Server), None, None, ExchangeMode::Manual, false);
+        let mut f = SetupForm::new(Some(Role::Server), None, None);
         f.target = "not-an-address".into();
         let err = f.submit().unwrap_err();
         assert!(err.contains("invalid address"));
@@ -700,13 +625,7 @@ mod tests {
 
     #[test]
     fn setup_form_backspace_and_edit_only_on_setting_field() {
-        let mut f = SetupForm::new(
-            Some(Role::Client),
-            Some(12345),
-            None,
-            ExchangeMode::Manual,
-            false,
-        );
+        let mut f = SetupForm::new(Some(Role::Client), Some(12345), None);
         // In the role field, Backspace is inert.
         f.focused = SetupField::Role;
         let before = f.port.clone();
@@ -720,46 +639,15 @@ mod tests {
     }
 
     #[test]
-    fn setup_form_toggles_channel_only_when_telegram_available() {
-        let mut f = SetupForm::new(
-            Some(Role::Client),
-            Some(12345),
-            None,
-            ExchangeMode::Manual,
-            false,
-        );
-        f.apply(FormKey::Char('t'));
-        assert_eq!(f.channel, ExchangeMode::Manual);
-
-        let mut f = SetupForm::new(
-            Some(Role::Client),
-            Some(12345),
-            None,
-            ExchangeMode::Manual,
-            true,
-        );
-        f.apply(FormKey::Char('t'));
-        assert_eq!(f.channel, ExchangeMode::Telegram);
-        f.apply(FormKey::Char('t'));
-        assert_eq!(f.channel, ExchangeMode::Manual);
-    }
-
-    #[test]
     fn setup_form_q_aborts() {
-        let mut f = SetupForm::new(
-            Some(Role::Client),
-            Some(12345),
-            None,
-            ExchangeMode::Manual,
-            false,
-        );
+        let mut f = SetupForm::new(Some(Role::Client), Some(12345), None);
         f.focused = SetupField::Setting;
         assert_eq!(f.apply(FormKey::Char('q')), FormKeyOutcome::Abort);
     }
 
     #[test]
     fn setup_form_keeps_error_until_next_keystroke() {
-        let mut f = SetupForm::new(None, None, None, ExchangeMode::Manual, false);
+        let mut f = SetupForm::new(None, None, None);
         assert!(f.submit().is_err());
         f.error = Some("x".into());
         f.apply(FormKey::Unhandled);

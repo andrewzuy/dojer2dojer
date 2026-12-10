@@ -34,9 +34,9 @@ impl Role {
         }
     }
 
-    /// Parse a role from its wire/setup form: `client`/`server`
-    /// (case-insensitive, surrounding whitespace tolerated). Used for
-    /// `PTUN ROLE` lines and setup input.
+    /// Parse a role from its setup/wire form: `client`/`server`
+    /// (case-insensitive, surrounding whitespace tolerated). Used for the
+    /// setup screen and the role field of a DHT announcement record.
     pub fn parse(s: &str) -> Option<Role> {
         match s.trim().to_ascii_lowercase().as_str() {
             "client" => Some(Role::Client),

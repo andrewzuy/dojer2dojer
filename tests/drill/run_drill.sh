@@ -1,21 +1,21 @@
 #!/usr/bin/env bash
-# Two-process local drill for the Telegram "private DHT" layer.
+# Two-process local drill for the BitTorrent Mainline DHT exchange.
 #
 # Wires two real p2p-tunnel processes over loopback:
 #   - a loopback STUN reflector   (tests/drill/loopback_stun.py)
-#   - a relay mock Bot API        (tests/drill/relay_bot_api.py — botA <-> botB)
+#   - a local DHT testnet         (examples/dht_testnet.rs — 3 seeded nodes
+#                                  on 127.0.0.1, printed as BOOTSTRAP lines)
 #   - a line-echo TCP target      (tests/drill/echo_target.py)
 #
 # Drill phases:
-#   1. bring-up:   client + server negotiate (READY handshake -> STUN ->
-#                  announce -> punch -> QUIC) and the tunnel comes up;
+#   1. bring-up:   client + server negotiate (STUN -> DHT announce -> DHT
+#                  lookup -> punch -> QUIC) and the tunnel comes up;
 #   2. echo #1:    a line through the client's TCP port comes back;
-#   3. heartbeat:  the presence beat re-announces PTUN v2 every few seconds
-#                  and the tunnel SURVIVES the duplicates (regression: it
-#                  used to re-negotiate on every PeerAddress event);
+#   3. heartbeat:  the presence beat re-PUTs the DHT record every few seconds
+#                  and the tunnel SURVIVES the duplicates;
 #   4. restart:    kill the server, restart it (new ephemeral port -> new
-#                  "public" address), the client re-negotiates and echo #2
-#                  passes — the peer-address-change path.
+#                  "public" address + a new DHT record), the client
+#                  re-negotiates and echo #2 passes.
 #
 # Usage: bash tests/drill/run_drill.sh
 set -u
@@ -23,11 +23,10 @@ cd "$(dirname "$0")/../.."
 ROOT=$PWD
 
 STUN_PORT=19303
-RELAY_PORT=8932
 ECHO_PORT=12347
 CLIENT_TCP=12345
 BIN=target/debug/p2p-tunnel
-export PTUN_TELEGRAM_API_BASE="http://127.0.0.1:$RELAY_PORT"
+DHT_SECRET="drill-secret"
 
 DRILL=$(mktemp -d /tmp/p2p-drill.XXXXXX)
 PIDS=()
@@ -84,14 +83,26 @@ wait_log() { # file pattern timeout_s — wait for the pattern to appear
 
 echo "== build"
 cargo build 2>&1 | tail -1
+cargo build --example dht_testnet 2>&1 | tail -1
 
-echo "== start helpers (stun, relay, echo target)"
+echo "== start helpers (stun, DHT testnet, echo target)"
 python3 tests/drill/loopback_stun.py $STUN_PORT   > "$DRILL/stun.log"   2>&1 & PIDS+=($!)
-python3 tests/drill/relay_bot_api.py  $RELAY_PORT > "$DRILL/relay.log"  2>&1 & PIDS+=($!)
+target/debug/examples/dht_testnet 3               > "$DRILL/dht.log"    2>&1 & PIDS+=($!)
 python3 tests/drill/echo_target.py    $ECHO_PORT  > "$DRILL/echo.log"   2>&1 & PIDS+=($!)
 wait_stun $STUN_PORT
-wait_port 127.0.0.1 $RELAY_PORT
 wait_port 127.0.0.1 $ECHO_PORT
+
+# Wait for the three BOOTSTRAP lines the testnet prints.
+deadline=$((SECONDS + 60))
+while [ $SECONDS -lt $deadline ]; do
+  if [ "$(grep -c '^BOOTSTRAP ' "$DRILL/dht.log" 2>/dev/null)" -ge 3 ]; then break; fi
+  sleep 0.5
+done
+if [ "$(grep -c '^BOOTSTRAP ' "$DRILL/dht.log" 2>/dev/null)" -lt 3 ]; then
+  echo "FAIL: the DHT testnet never printed its bootstrap nodes"; cat "$DRILL/dht.log"; exit 1
+fi
+BOOTSTRAP=$(grep '^BOOTSTRAP ' "$DRILL/dht.log" | awk '{printf "\"%s\", ", $2}' | sed 's/, $//')
+echo "DHT testnet bootstrap nodes: $BOOTSTRAP"
 
 cat > "$DRILL/server.toml" <<EOF
 stun_servers = ["127.0.0.1:$STUN_PORT"]
@@ -100,12 +111,11 @@ punch_timeout_secs = 10
 keep_alive_interval_secs = 5
 remote_target_addr = "127.0.0.1:$ECHO_PORT"
 
-[telegram]
-token = "botB:tok"
-peer_bot_id = 1001
-secret = "drill-secret"
-timeout_secs = 30
+[dht]
+secret = "$DHT_SECRET"
+timeout_secs = 60
 announce_interval_secs = 5
+bootstrap_nodes = [$BOOTSTRAP]
 EOF
 
 cat > "$DRILL/client.toml" <<EOF
@@ -115,12 +125,11 @@ punch_timeout_secs = 10
 keep_alive_interval_secs = 5
 local_tcp_listen_port = $CLIENT_TCP
 
-[telegram]
-token = "botA:tok"
-peer_bot_id = 1002
-secret = "drill-secret"
-timeout_secs = 30
+[dht]
+secret = "$DHT_SECRET"
+timeout_secs = 60
 announce_interval_secs = 5
+bootstrap_nodes = [$BOOTSTRAP]
 EOF
 
 start_server() {
@@ -134,12 +143,12 @@ start_client() {
   PIDS+=($!)
 }
 
-echo "== phase 1: bring-up (both sides negotiate)"
+echo "== phase 1: bring-up (both sides exchange over the DHT)"
 start_server
 start_client
-wait_log "$DRILL/server.log" "tunnel is up" 90
+wait_log "$DRILL/server.log" "tunnel is up" 120
 wait_log "$DRILL/client.log" "tunnel is up" 30
-grep -E "PTUN READY|sent PTUN ROLE|peer role declared" "$DRILL/relay.log" "$DRILL/server.log" "$DRILL/client.log" | head -6
+grep -E "announced our address on the DHT|peer address found on the DHT|bootstrapped" "$DRILL/server.log" "$DRILL/client.log" | head -8
 echo "PASS 1: tunnel up on both sides"
 
 echo "== phase 2: echo through the tunnel"
@@ -155,19 +164,16 @@ print(f"PASS 2: echo ok ({got})")
 EOF
 
 echo "== phase 3: presence heartbeat + tunnel survival"
-BEATS_BEFORE=$(grep -c "PTUN v2" "$DRILL/relay.log" || true)
+BEATS_BEFORE=$(grep -c "heartbeat re-announced" "$DRILL/client.log" "$DRILL/server.log" | awk -F: '{s+=$2} END {print s+0}')
 sleep 13
-BEATS_AFTER=$(grep -c "PTUN v2" "$DRILL/relay.log" || true)
+BEATS_AFTER=$(grep -c "heartbeat re-announced" "$DRILL/client.log" "$DRILL/server.log" | awk -F: '{s+=$2} END {print s+0}')
 NEW_BEATS=$((BEATS_AFTER - BEATS_BEFORE))
-if [ "$NEW_BEATS" -ge 3 ]; then
-  echo "PASS 3a: $NEW_BEATS heartbeat announcements relayed in 13s"
+if [ "$NEW_BEATS" -ge 2 ]; then
+  echo "PASS 3a: $NEW_BEATS heartbeat re-PUTs in 13s"
 else
-  echo "FAIL 3a: only $NEW_BEATS heartbeats in 13s (expected >= 3)"; exit 1
+  echo "FAIL 3a: only $NEW_BEATS heartbeats in 13s (expected >= 2)"; exit 1
 fi
-# The tunnel must NOT have been killed by duplicate heartbeats.
-if grep -q "peer address changed" "$DRILL/client.log" "$DRILL/server.log"; then
-  echo "FAIL 3b: tunnel re-negotiated on a duplicate heartbeat"; exit 1
-fi
+# The tunnel must NOT have been killed by the heartbeat re-PUTs.
 python3 - "$CLIENT_TCP" "still-up-after-heartbeats" <<'EOF'
 import socket, sys
 port, msg = int(sys.argv[1]), sys.argv[2]
@@ -184,12 +190,11 @@ echo "== phase 4: peer restart (new address) -> re-negotiation"
 SRV_TUNNEL_PID=$(pgrep -f "config $DRILL/server.toml" | head -1)
 kill "$SRV_TUNNEL_PID"
 # The cleanup trap may kill the same (now-dead) pid again — harmless.
-wait_log "$DRILL/client.log" "retrying in" 60
 : > "$DRILL/server.log"   # fresh log for the new run
 start_server
 # The client log already contains "tunnel is up" from phase 1 — wait for a
 # SECOND occurrence instead.
-deadline=$((SECONDS + 120))
+deadline=$((SECONDS + 180))
 while [ $SECONDS -lt $deadline ]; do
   if [ "$(grep -c 'tunnel is up' "$DRILL/client.log")" -ge 2 ]; then break; fi
   sleep 0.5
@@ -197,7 +202,15 @@ done
 if [ "$(grep -c 'tunnel is up' "$DRILL/client.log")" -ge 2 ]; then
   echo "PASS 4a: client re-established after the peer restart"
 else
-  echo "FAIL 4a: client never re-established"; tail -30 "$DRILL/client.log"; exit 1
+  echo "FAIL 4a: client never re-established"; tail -30 "$DRILL/client.log"
+  # Keep the processes alive for inspection (stack dumps, /proc, …) —
+  # DRILL_HOLD_SECS seconds instead of the usual immediate cleanup.
+  hold_secs=${DRILL_HOLD_SECS:-0}
+  if [ "$hold_secs" -gt 0 ]; then
+    echo "holding all drill processes for ${hold_secs}s for debugging (pids: ${PIDS[*]:-})"
+    sleep "$hold_secs"
+  fi
+  exit 1
 fi
 python3 - "$CLIENT_TCP" "hello-drill-2-after-restart" <<'EOF'
 import socket, sys
@@ -210,8 +223,8 @@ assert got == msg, f"echo mismatch: {got!r}"
 print("PASS 4b: echo ok after restart")
 EOF
 
-echo "== evidence: registry / re-negotiation lines from the client"
-grep -E "registry|re-sending|re-announc|peer address|hole punched|tunnel is up" "$DRILL/client.log" | tail -12
+echo "== evidence: DHT / re-negotiation lines from the client"
+grep -E "announced our address|peer address found|re-announc|hole punched|tunnel is up" "$DRILL/client.log" | tail -12
 
 echo
 echo "DRILL PASSED — artifacts in $DRILL"

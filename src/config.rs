@@ -28,66 +28,56 @@ pub struct Config {
     /// `--role` flag wins over this key).
     #[serde(default)]
     pub role: Option<String>,
-    /// Optional Telegram bot-to-bot signaling (the `[telegram]` table).
-    /// Presence alone does not activate it — the `--telegram` CLI flag does.
+    /// Optional BitTorrent Mainline DHT address exchange (the `[dht]`
+    /// table). The default exchange when the table carries a `secret`.
     #[serde(default)]
-    pub telegram: Option<TelegramConfig>,
+    pub dht: Option<DhtConfig>,
 }
 
-/// Telegram bot-to-bot signaling settings (see `src/telegram.rs`).
+/// BitTorrent Mainline DHT address-exchange settings (see `src/dht.rs`).
 ///
-/// Enables the second, automatic address-exchange channel: this machine's
-/// bot and the peer's bot DM each other their public addresses, so nobody
-/// has to copy/paste an address between terminals. Both bots need
-/// Bot-to-Bot Communication Mode enabled in @BotFather.
+/// Both operators paste the *same* `secret` into their configs; from it (and
+/// their role) each side derives its announcement key pair, PUTs its public
+/// address under its own key, and reads the peer's under the peer's key —
+/// no accounts, no bots, no copy/paste.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
-pub struct TelegramConfig {
-    /// This bot's API token from @BotFather (`123456:ABC-DEF...`).
-    pub token: String,
-    /// The *peer's* bot's numeric user id (what `getMe.id` / `/id@BotFather`
-    /// prints). Private bot-to-bot messages are sent to this id as `chat_id`.
-    pub peer_bot_id: i64,
-    /// How long (seconds) to wait for the peer bot's address before falling
-    /// back to the manual "type the address" prompt.
-    #[serde(default = "default_telegram_timeout_secs")]
+pub struct DhtConfig {
+    /// The shared secret both operators must paste into their configs. It
+    /// seeds the ed25519 key derivation for the announcement records, so
+    /// only someone holding the secret can write a record — and only the
+    /// two operators who share it look for each other's.
+    pub secret: String,
+    /// How long (seconds) to wait for the peer's address before failing the
+    /// attempt (the supervisor retries; the manual prompt is never entered
+    /// automatically).
+    #[serde(default = "default_dht_timeout_secs")]
     pub timeout_secs: u64,
-    /// A small shared secret both operators must paste into their configs.
-    /// It travels in the `PTUN READY` line the bots exchange *before* STUN,
-    /// which proves the other bot is up and listening (see
-    /// `telegram::Telegram::handshake`). Required for the `--telegram` path.
-    #[serde(default)]
-    pub secret: Option<String>,
-    /// How often (in seconds) to re-announce our address (`PTUN v2 <epoch>
-    /// <seq> <ip:port>`) while the process lives — the Telegram layer's
-    /// "DHT" presence beat. The peer keeps a registry of the newest
-    /// *accepted* announcement (delayed/replayed lines are gated out), so
-    /// an address change (NAT rebind, new lease) is picked up within one
-    /// interval instead of a full re-exchange. `0` disables the heartbeat.
-    #[serde(default = "default_announce_interval_secs")]
+    /// How often (in seconds) to re-PUT our address while the process lives —
+    /// the presence beat that keeps the DHT record inside the peer's
+    /// staleness gate. `0` disables the heartbeat.
+    #[serde(default = "default_dht_announce_interval_secs")]
     pub announce_interval_secs: u64,
+    /// Bootstrap nodes (`ip:port`), e.g. `["router.bittorrent.com:6881"]`.
+    /// Empty = the crate's default public Mainline routers.
+    #[serde(default)]
+    pub bootstrap_nodes: Vec<String>,
 }
 
-impl TelegramConfig {
-    /// True when the table is usable for the Telegram exchange: a token, a
-    /// peer bot id and the shared secret are all present. v2 defaults to
-    /// Telegram only for complete tables (see `cli::resolve_exchange_mode`).
+impl DhtConfig {
+    /// True when the table is usable for the DHT exchange: the shared secret
+    /// is present. DHT is the default exchange only for complete tables
+    /// (see `cli::resolve_exchange_mode`).
     pub fn is_complete(&self) -> bool {
-        !self.token.trim().is_empty()
-            && self.peer_bot_id > 0
-            && self
-                .secret
-                .as_deref()
-                .map(str::trim)
-                .is_some_and(|s| !s.is_empty())
+        !self.secret.trim().is_empty()
     }
 }
 
-fn default_telegram_timeout_secs() -> u64 {
+fn default_dht_timeout_secs() -> u64 {
     120
 }
 
-fn default_announce_interval_secs() -> u64 {
-    20
+fn default_dht_announce_interval_secs() -> u64 {
+    60
 }
 
 fn default_punch_interval_ms() -> u64 {
@@ -168,7 +158,7 @@ mod tests {
             local_tcp_listen_port: port,
             remote_target_addr: target.map(str::to_string),
             role: role.map(str::to_string),
-            telegram: None,
+            dht: None,
         }
     }
 
@@ -230,39 +220,17 @@ mod tests {
     }
 
     #[test]
-    fn telegram_is_complete_matrix() {
-        let base = TelegramConfig {
-            token: "t".into(),
-            peer_bot_id: 9,
+    fn dht_is_complete_matrix() {
+        let base = DhtConfig {
+            secret: "s".into(),
             timeout_secs: 120,
-            secret: Some("s".into()),
-            announce_interval_secs: 20,
+            announce_interval_secs: 60,
+            bootstrap_nodes: vec![],
         };
         assert!(base.is_complete());
         assert!(
-            !TelegramConfig {
-                token: "  ".into(),
-                ..base.clone()
-            }
-            .is_complete()
-        );
-        assert!(
-            !TelegramConfig {
-                peer_bot_id: 0,
-                ..base.clone()
-            }
-            .is_complete()
-        );
-        assert!(
-            !TelegramConfig {
-                secret: None,
-                ..base.clone()
-            }
-            .is_complete()
-        );
-        assert!(
-            !TelegramConfig {
-                secret: Some("   ".into()),
+            !DhtConfig {
+                secret: "  ".into(),
                 ..base
             }
             .is_complete()
@@ -289,51 +257,54 @@ remote_target_addr = "127.0.0.1:8080"
         assert_eq!(cfg.keep_alive_interval_secs, 5); // default
         assert_eq!(cfg.local_tcp_listen_port, Some(12345));
         assert_eq!(cfg.remote_target_addr.as_deref(), Some("127.0.0.1:8080"));
-        assert_eq!(cfg.telegram, None); // absent table → None
+        assert_eq!(cfg.dht, None); // absent table → None
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn loads_telegram_section() {
+    fn loads_dht_section() {
         let dir = std::env::temp_dir();
-        let path = dir.join("p2p-tunnel-test-config-tg.toml");
+        let path = dir.join("p2p-tunnel-test-config-dht.toml");
         std::fs::write(
             &path,
             r#"
 stun_servers = ["stun.l.google.com:19302"]
 
-[telegram]
-token = "123456:ABC-DEF"
-peer_bot_id = 987654321
+[dht]
+secret = "my-secret"
+bootstrap_nodes = ["127.0.0.1:6881"]
 "#,
         )
         .unwrap();
         let cfg = Config::load(&path).unwrap();
-        let tg = cfg.telegram.expect("[telegram] table present");
-        assert_eq!(tg.token, "123456:ABC-DEF");
-        assert_eq!(tg.peer_bot_id, 987654321);
-        assert_eq!(tg.timeout_secs, 120); // default
+        let dht = cfg.dht.expect("[dht] table present");
+        assert_eq!(dht.secret, "my-secret");
+        assert_eq!(dht.timeout_secs, 120); // default
+        assert_eq!(dht.announce_interval_secs, 60); // default
+        assert_eq!(dht.bootstrap_nodes, vec!["127.0.0.1:6881"]);
         let _ = std::fs::remove_file(&path);
     }
 
     #[test]
-    fn telegram_timeout_override() {
+    fn dht_timeout_and_interval_overrides() {
         let dir = std::env::temp_dir();
-        let path = dir.join("p2p-tunnel-test-config-tg2.toml");
+        let path = dir.join("p2p-tunnel-test-config-dht2.toml");
         std::fs::write(
             &path,
             r#"
 stun_servers = ["stun.l.google.com:19302"]
 
-[telegram]
-token = "t"
-peer_bot_id = 1
+[dht]
+secret = "s"
 timeout_secs = 5
+announce_interval_secs = 0
 "#,
         )
         .unwrap();
         let cfg = Config::load(&path).unwrap();
-        assert_eq!(cfg.telegram.unwrap().timeout_secs, 5);
+        let dht = cfg.dht.unwrap();
+        assert_eq!(dht.timeout_secs, 5);
+        assert_eq!(dht.announce_interval_secs, 0); // explicit 0 disables the beat
         let _ = std::fs::remove_file(&path);
     }
 

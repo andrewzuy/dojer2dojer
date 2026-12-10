@@ -50,7 +50,7 @@ async fn main() {
     // on we switch the stderr formatter to `off` so it never interleaves with
     // the alternate screen — the TUI is the single source of truth and already
     // surfaces every meaningful stage as an event. Either way, every event
-    // from the telegram module is ALSO forwarded into the in-process debug
+    // from the dht module is ALSO forwarded into the in-process debug
     // buffer (see debug_log), which the render loop paints into the debug
     // window.
     let log_level = if use_tui {
@@ -110,8 +110,8 @@ async fn run(cli: cli::Cli, ui: TuiHandle) -> anyhow::Result<()> {
     // the run, and the shared secret (if configured) is registered so every
     // line stored in the buffer is scrubbed of it.
     debug_log::init();
-    if let Some(tg) = cfg.telegram.as_ref() {
-        debug_log::set_secret(tg.secret.as_deref().unwrap_or(""));
+    if let Some(dht) = cfg.dht.as_ref() {
+        debug_log::set_secret(&dht.secret);
     }
 
     ui.emit(TuiEvent::Log(
@@ -127,12 +127,12 @@ async fn run(cli: cli::Cli, ui: TuiHandle) -> anyhow::Result<()> {
         keep_alive_interval_secs = cfg.keep_alive_interval_secs,
         local_tcp_listen_port = ?cfg.local_tcp_listen_port,
         remote_target_addr = ?cfg.remote_target_addr,
-        telegram = cfg.telegram.is_some(),
+        dht = cfg.dht.is_some(),
         role = ?cfg.role,
         "loaded config"
     );
 
-    // v2: the supervisor resolves role/setting/channel (interactive setup),
+    // The supervisor resolves role/setting (interactive setup),
     // then loops until the user aborts or a structural error occurs.
     supervisor::run(&cfg, &cli, &ui).await
 }

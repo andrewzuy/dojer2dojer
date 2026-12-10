@@ -31,13 +31,19 @@ keep_alive_interval_secs = 5
 # Uncomment on the machine that holds the target service.
 # remote_target_addr = "192.168.1.50:22"
 
-#[telegram]
-#token = "123456:ABC-DEF…"    # THIS machine's bot token
-#peer_bot_id = 987654321      # the PEER bot's numeric id
-#secret = "shared-secret"      # the shared secret for the readiness handshake
-#timeout_secs = 120            # optional; default 120
-#announce_interval_secs = 20   # optional; presence heartbeat — how often to
-                               # re-announce our address as an ordered
-                               # PTUN v2 <epoch> <seq> <ip:port> line while
-                               # running (the peer's "DHT" record of us).
+# Address exchange over the BitTorrent Mainline DHT (the default). Uncomment
+# and set a secret BOTH machines paste identically — from it each side derives
+# its announcement key pair, PUTs its public address under its own key, and
+# reads the peer's under the peer's key. No accounts, no bots, no copy/paste.
+#[dht]
+#secret = "shared-secret"       # MUST match the peer machine's value
+#timeout_secs = 120             # optional; default 120 — how long to wait
+                               # for the peer's DHT record before retrying.
+#announce_interval_secs = 60    # optional; presence heartbeat — how often to
+                               # re-PUT our address while running, keeping the
+                               # record inside the peer's staleness gate.
                                # 0 disables the heartbeat.
+#bootstrap_nodes = [            # optional; default = the public Mainline
+#    "router.bittorrent.com:6881",  # routers. Point this at a private/local
+#    "dht.transmissionbt.com:6881", # testnet for drills and airgapped setups.
+#]

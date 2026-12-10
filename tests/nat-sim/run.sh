@@ -14,7 +14,7 @@
 # its address; the box additionally SNATs forwarded traffic so each side
 # sees the peer's *fake public* address (what punch() and QUIC validate).
 #
-# Exchange mode is MANUAL (the namespaces have no uplink, so Telegram is not
+# Exchange mode is MANUAL (the namespaces have no uplink, so the DHT is not
 # reachable): the driver feeds each side the peer's discovered address via a
 # FIFO, and re-feeds during the reconnect drill as addresses change.
 #

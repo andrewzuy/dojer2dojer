@@ -149,7 +149,7 @@ mod tests {
             local_tcp_listen_port: None,
             remote_target_addr: None,
             role: None,
-            telegram: None,
+            dht: None,
         }
     }
 

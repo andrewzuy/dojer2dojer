@@ -7,8 +7,9 @@ A small Rust CLI that lets two machines behind NATs reach each other's
 
 The flow is: **you pick who serves** (client/server, with a live setup screen),
 both sides discover their public addresses, exchange them automatically over
-Telegram (manual prompt as fallback), punch through the NATs, and keep the
-tunnel alive — re-negotiating automatically if it drops.
+the **BitTorrent Mainline DHT**, punch through the NATs, and keep the tunnel
+alive — re-negotiating automatically if it drops. The manual prompt is never
+a silent fallback: it takes an explicit `--manual` flag (CLI mode only).
 
 Type one address into the other machine, and a normal TCP tool (`ssh`,
 `nc`, `curl`, …) works as if the two machines were on the same LAN.
@@ -52,7 +53,7 @@ makes the design work.
 3. [Requirements](#requirements)
 4. [Getting a binary](#getting-a-binary) and [Building from source](#building-from-source)
 5. [Quick start (two machines, SSH to a home server)](#quick-start)
-6. [Telegram address exchange (the default)](#telegram-address-exchange-the-default)
+6. [DHT address exchange (the default)](#dht-address-exchange-the-default)
 7. [Configuration reference](#configuration-reference-configtoml)
 8. [CLI reference](#cli-reference)
 9. [Examples](#examples)
@@ -68,84 +69,72 @@ makes the design work.
 
 Everything below happens on **both** machines, in the same order. The setup
 screen appears first, then the exchange, and each side ends with the same
-story: **you pick who serves, the two sides prove they're up, discover their
-addresses, cross-check roles, punch, handshake, and tunnel — retrying
-automatically if it drops.**
+story: **you pick who serves, both sides discover their addresses, exchange
+them over the DHT, punch, handshake, and tunnel — retrying automatically if
+it drops.**
 
 ### 1. Startup setup
 
-The app asks for three things — the role, the setting for that role, and the
-address-exchange channel — and validates them before anything else happens.
+The app asks for two things — the role and the setting for that role — and
+validates them before anything else happens.
 
 - **Role** (`client` | `server`): `--role` flag → `role` config key →
-  interactive prompt. The two sides must disagree (opposite roles); the
-  exchange below makes that enforceable.
+  interactive prompt. The two sides must pick **opposite** roles; each side
+  simply is what it says it is (the role is also what seeds its DHT key
+  derivation, see below).
 - **Setting** — the one thing this machine does with the tunnel:
   - **client**: `127.0.0.1:<local_tcp_listen_port>` — the local port the
     tunnel is offered on.
   - **server**: `<remote_target_addr>` — the private service on this machine
     that tunneled traffic is delivered to.
-- **Channel** — how the peer address is exchanged (Telegram or manual; see
-  below).
 
 The setting is validated at setup time (a reachable port number, a parseable
 `ip:port`), so a config mistake surfaces immediately — not after the punch.
 
-### 2. Readiness handshake + STUN discovery (Telegram mode)
+The address-exchange mode is *not* chosen here: it comes from the CLI flags
+and the config (DHT when a usable `[dht]` table exists, manual otherwise).
 
-1. **Readiness handshake.** Before anything is sent, each bot sends the peer
-   a `PTUN READY <secret>` line — and a `PTUN ROLE <client|server>` line
-   declaring its role — and waits for the peer's. This proves the peer bot
-   is up and listening *before* anything else; the shared secret is the only
-   cross-machine credential the handshake needs. Any failure here falls back
-   to the manual prompt.
-2. **STUN discovery.** A raw RFC 5389 **Binding Request** is sent from THE
-   socket to each configured STUN server (manual implementation — no STUN
-   crate, because the socket must stay under our control for the later
-   phases). Each server gets up to 3 s, and the whole list is tried twice.
-   The response's `XOR-MAPPED-ADDRESS` attribute tells us the public
-   `ip:port` the rest of the internet sees for this socket.
+### 2. STUN discovery
 
-Manual mode (`--manual`, or no usable `[telegram]` table) skips the handshake
-and goes straight to STUN.
+A raw RFC 5389 **Binding Request** is sent from THE
+socket to each configured STUN server (manual implementation — no STUN
+crate, because the socket must stay under our control for the later
+phases). Each server gets up to 3 s, and the whole list is tried twice.
+The response's `XOR-MAPPED-ADDRESS` attribute tells us the public
+`ip:port` the rest of the internet sees for this socket.
 
-### 3. Peer address exchange — announce + wait
+### 3. Peer address exchange — the Mainline DHT
 
-When a usable `[telegram]` table is configured, the two sides exchange
-addresses automatically — **no copy/paste**:
+When a usable `[dht]` table is configured, the two sides exchange
+addresses automatically — **no copy/paste, no accounts, no bots**:
 
-1. Each bot announces its public address as an ordered `PTUN v2 <epoch>
-   <seq> <ip:port>` line to the peer bot (`epoch` identifies the run of the
-   process, `seq` counts announcements within it).
-2. Each side waits for the peer's announcement (bounded by `timeout_secs`,
-   default 120 s). A stale line older than 10 minutes is ignored, the
-   own-echo is dropped, and a delayed or out-of-order line (older `seq`,
-   or an older run's `epoch` with an older Telegram `date`) can never
-   clobber the newest announcement — so nothing re-processed or replayed is
-   accepted.
-3. If the timeout fires or Telegram is unreachable, the app logs the reason
-   and drops back to the **manual prompt** (type the peer's address).
+1. From the shared `secret` (plus this machine's role) each side derives an
+   ed25519 key pair and PUTs its announcement — a BEP 44 *mutable item*
+   `<unix-ts> <ip:port> <role>` — under its own key. The peer's key is the
+   derivation under the **opposite** role, so neither side has to publish
+   any key material.
+2. Each side polls the peer's record (bounded by `timeout_secs`, default
+   120 s), re-PUTting its own record on every 10 s slice so a lost write
+   converges. A record older than 10 minutes (by the publisher's clock) is
+   treated as stale and ignored — a dead peer's address is never punched.
+3. A background presence heartbeat re-PUTs the record every
+   `announce_interval_secs` for the life of the process, keeping the
+   timestamp fresh even while the tunnel is up.
+4. If the timeout fires or the DHT is unreachable, the app logs the reason
+   and **retries** the exchange. It never switches to the manual prompt on
+   its own — that takes an explicit `--manual` flag.
 
-Manual mode — `--manual`, or no usable table — is the unchanged fallback:
-each side prints its address, you exchange them out-of-band, and each enters
-the other's into the prompt (validated, re-prompted on bad input).
+Manual mode — `--manual`, or no usable `[dht]` table — is the unchanged
+fallback: each side prints its address, you exchange them out-of-band, and
+each enters the other's into the prompt (validated, re-prompted on bad
+input). It is a **CLI-only** mode: there is no in-TUI toggle.
 
 > **Addresses are session-scoped.** The port (and sometimes the IP) changes
 > every time the process runs, and the NAT mapping goes away when the process
 > exits or the binding expires. There is no persistent "tunnel address" —
 > exchange a fresh address for every session.
 
-### 4. Role cross-check (Telegram mode)
-
-As part of the readiness handshake each side declared its role. After the
-address exchange, the app cross-checks the two declarations: if they disagree
-— the same role on both sides, which can never tunnel — the app says so
-loudly (`role misconfiguration: …`) and stops *at startup*, re-selecting the
-setup screen instead of silently burning a punch cycle. A matching pair
-proceeds. The choice of role is never derived from addresses — you picked it
-at setup, and the cross-check makes sure both sides meant the same thing.
-
-### 5. UDP hole punching
+### 4. UDP hole punching
 
 Both sides repeatedly send a small UDP packet (a random 8-byte session
 nonce) to the peer's public address, every `punch_interval_ms`
@@ -155,7 +144,7 @@ ignored. Packets are sent for up to `punch_timeout_secs` (default 30 s).
 Because both sides punch at the same time, typical cone NATs open within a
 few seconds of both processes starting.
 
-### 6. Self-signed certificate + QUIC handshake
+### 5. Self-signed certificate + QUIC handshake
 
 A fresh **ECDSA P-256 self-signed certificate** (CN `p2p-tunnel`) is
 generated in memory once the role is known. The server presents it; the client accepts
@@ -167,7 +156,7 @@ fingerprint.
 The punched UDP socket is then handed to quinn, which takes ownership and
 performs the TLS 1.3 / QUIC handshake over it.
 
-### 7. TCP↔QUIC stream bridge
+### 6. TCP↔QUIC stream bridge
 
 - **Client role:** a local TCP listener on `127.0.0.1:<local_tcp_listen_port>`
   accepts connections. Each accepted connection gets its **own bidirectional
@@ -210,10 +199,11 @@ is exactly what you configured:
 - The **server** side exposes the private service: anything tunneled arrives
   at `remote_target_addr` on that machine.
 
-The two sides must choose **opposite** roles. The app enforces this at startup
-(in Telegram mode it cross-checks the peer's declared role and refuses to
-proceed on a conflict), so both sides always agree on who serves — there is
-no longer an "it depends on the public IP order" surprise.
+The two sides must choose **opposite** roles — each side simply is what it
+configured. The role also seeds the DHT key derivation (each side looks for
+the peer's record under the *opposite* role's key), so a same-role pair
+never even finds each other's announcement: the exchange times out and
+retries, which is the (loud) signal that one config is wrong.
 
 **Tip that removes the fiddling:** put both keys in *every* machine's config —
 `local_tcp_listen_port` (the port this machine will offer) and
@@ -314,6 +304,10 @@ role = "server"
 
 # The private service on THIS box to expose. Here: SSH on loopback.
 remote_target_addr = "127.0.0.1:22"
+
+# Automatic address exchange — paste the SAME secret on both machines.
+[dht]
+secret = "shared-secret"
 ```
 
 **Laptop** — consumes the tunnel (client role):
@@ -328,6 +322,10 @@ role = "client"
 
 # The port the laptop will offer, e.g. ssh -p 12345 user@127.0.0.1
 local_tcp_listen_port = 12345
+
+# Automatic address exchange — the SAME secret as the home box.
+[dht]
+secret = "shared-secret"
 ```
 
 (Role can also be set per-run with `--role`, overriding the config key. If
@@ -344,10 +342,10 @@ See [Which side exposes the service](#which-side-exposes-the-service) and the
 ./target/release/p2p-tunnel
 ```
 
-Each machine shows the setup screen (role + setting + channel). With a
-usable `[telegram]` table the address exchange is automatic — no flag needed.
-With `--manual` (or no usable table) each machine prints its public address;
-exchange them out-of-band and enter each one into the other's prompt:
+Each machine shows the setup screen (role + setting). With a usable `[dht]`
+table the address exchange is automatic — no flag needed. With `--manual`
+(or no usable table) each machine prints its public address; exchange them
+out-of-band and enter each one into the other's prompt:
 
 ```text
 # home box                                        # laptop
@@ -364,9 +362,11 @@ Within seconds (usually well under the 30 s punch timeout) both sides log
 success. The log is the same story on both machines:
 
 ```text
-role selected — setup complete                 # role + setting + channel
+role selected — setup complete                 # role + setting
+DHT node bootstrapped — exchanging addresses over the Mainline DHT
 discovered public address: 93.184.216.34:51000
-exchanging readiness with the peer bot over Telegram…   # Telegram mode
+announced our address on the DHT
+peer address found on the DHT addr=203.0.113.7:48000
 hole punched: packet received from peer  elapsed_ms=1412  sent=3
 QUIC endpoint ready
 QUIC connection established            # client
@@ -410,123 +410,102 @@ steps — and only a terminal condition (e.g. setup errors) exits non-zero.
 
 ---
 
-## Telegram address exchange (the default)
+## DHT address exchange (the default)
 
-When a usable `[telegram]` table is configured — a token, a peer bot id and a
-shared secret — both machines exchange addresses automatically using
-Telegram's [bot-to-bot](https://core.telegram.org/api/bots/bot-to-bot)
-capability. Each side's bot DMs the other side's bot:
+When a usable `[dht]` table is configured — just a shared `secret` — both
+machines exchange addresses automatically over the **BitTorrent Mainline
+DHT** (BEP 5 + BEP 44), using the [`mainline`](https://crates.io/crates/mainline)
+crate. No accounts, no bots, no copy/paste:
 
-- `PTUN READY <secret>` at startup (before STUN) — proves the peer bot is up
-- `PTUN ROLE <client|server>` — declares the role, cross-checked by the peer
-- `PTUN v2 <epoch> <seq> <ip:port>` — the public address, sent after STUN
-  **and re-sent every `[telegram].announce_interval_secs`** — a presence
-  heartbeat. `epoch` is a random per-run id and `seq` counts announcements
-  within the run, so every announcement is individually orderable (legacy
-  `PTUN v1` peers are still understood).
+- Each side derives an ed25519 key pair from the shared secret and its
+  **role**: `signing_key = ed25519(SHA-256("p2p-tunnel dht v1" <secret> <role>))`.
+  The peer's key is the derivation under the **opposite** role — so both
+  sides know where to look without exchanging any key material, and only
+  someone holding the secret can write a record.
+- Each side PUTs its announcement — a BEP 44 *mutable item*
+  `<unix-ts> <ip:port> <role>` — under its own key, and GETs the peer's
+  under the peer's key. The DHT storage nodes enforce the mutable item's
+  sequence number, so a stale record can never masquerade as a newer one.
+- The DHT node runs in **client mode** (outbound UDP only — both PUT and GET
+  work behind NAT because responses return through the same mapping the
+  query opened) and lives for the whole app: one node is created lazily on
+  the first attempt and shared across attempts.
 
-The channel doubles as a **private presence registry** (a one-entry "DHT"):
-each side keeps the peer's newest announcement and re-announces its own on a
-heartbeat, so the two machines converge on each other's *current* address
-even when a NAT rebind or a new DHCP lease moves it. Concretely:
+The exchange is **pull-only** (the DHT has no push channel), so the
+supervisor polls the peer's record every 10 s, re-PUTting its own record on
+the same cadence — a lost write converges within one window. Concretely:
 
-- the watcher caches every *accepted* announcement line — a handshake that
-  finds a recent cache entry skips the READY wait ("DHT lookup" fast path);
-- the registry gate drops delayed, duplicated and reordered lines (older
-  `seq`, a seen `(epoch, seq)`, or an older run's `epoch` with an older
-  Telegram `date`), and a `PTUN BYE` invalidates the cached record at once —
-  a restarted peer is never approached through its dead address;
-- the watcher **drains the pending update backlog at startup**, so lines
-  queued before this run (old addresses from a previous session) are never
-  consumed as fresh;
-- the QUIC handshake watches the Telegram stream too — a peer BYE or a
-  changed peer address ends the wait immediately instead of burning the
-  whole quinn timeout toward a dead target;
-- no negotiation phase stalls: the READY handshake re-sends every 10 s,
-  the address wait re-announces every 10 s, and STUN retries within the
-  attempt — nothing gives up on a single lost line;
-- a peer address change mid-punch re-punches toward the new address;
-  mid-tunnel it triggers an immediate re-negotiation instead of waiting
-  for the dead connection to time out.
+- a record older than 10 minutes (by the publisher's clock) is treated as
+  stale and ignored — a dead peer's address is never punched;
+- a background **presence heartbeat** re-PUTs the record every
+  `announce_interval_secs` for the life of the process, so the peer's
+  staleness gate never rejects a live peer's record — even after a NAT
+  rebind, the next attempt's fresh STUN + publish moves the record;
+- a same-role record (both sides configured the same role) is rejected with
+  a clear misconfiguration message instead of being punched;
+- the record carries the role, and the lookup only ever reads the
+  *opposite* role's key — a same-role pair never even finds each other.
 
-This is **the default**, not an opt-in. The manual prompt remains the fallback
-whenever Telegram is unusable — no `[telegram]` table, an incomplete one, a
-bad token, a peer bot that isn't answering, or a timeout. `--manual` (alias
-`--no-telegram`) forces the manual prompt; `--telegram` validates and errors
-early on a missing table.
+This is **the default**, not an opt-in. The app **never falls back to the
+manual prompt automatically** — an unreachable DHT, a bootstrap failure, or
+a timeout is retried with a logged reason instead. The manual mode is only
+entered by explicit operator desire: `--manual` at startup (CLI mode only —
+there is no in-TUI toggle). `--dht` validates and errors early on a missing
+table. Without a usable `[dht]` table the default is manual — there is
+nothing else to run.
 
 ### Set it up
 
-1. Create **two** bots in [@BotFather](https://t.me/BotFather) (one per
-   machine) and note each one's **API token** (`123456:ABC-DEF…`).
-2. On **each** bot: BotFather → *Bot Settings* → *Bot-to-Bot Communication*
-   → **Enable**. Without this, `sendMessage` to a bot returns
-   `USER_BOT_TO_BOT_DISABLED`.
-3. Get each bot's **numeric id** (BotFather can show it, or any `@id` bot on
-   the bot's profile).
-4. In each machine's `config.toml`, add a `[telegram]` table with **this
-   machine's** token, the **peer bot's** id, and a shared secret both
-   operators must agree on:
+1. Pick a secret both operators agree on (any long random string — it never
+   travels the network; only its SHA-256-derived keys do).
+2. In each machine's `config.toml`, add a `[dht]` table with the **same**
+   secret:
 
    ```toml
-   [telegram]
-   token = "123456:ABC-DEF…"   # THIS machine's bot token
-   peer_bot_id = 987654321      # the PEER bot's numeric id
-   secret = "shared-secret"      # must match the peer's config
-   # timeout_secs = 120        # optional; default 120
+   [dht]
+   secret = "shared-secret"   # identical on BOTH machines
+   # timeout_secs = 120       # optional; default 120
+   # announce_interval_secs = 60  # optional; presence heartbeat, 0 = off
+   # bootstrap_nodes = ["router.bittorrent.com:6881"]  # optional
    ```
 
-   The two tables point at each other: machine A's `peer_bot_id` is bot B's
-   id, and machine B's `peer_bot_id` is bot A's id. The `secret` goes in both
-   configs unchanged — it travels to the peer in the `PTUN READY` line and is
-   how each side proves the peer is up and means the same thing.
-5. Run both sides:
+   Nothing else: no tokens, no peer ids, no per-machine values. The two
+   configs differ only in the role/setting keys.
+3. Run both sides:
 
    ```sh
    ./p2p-tunnel
    ```
 
-   The exchange happens automatically — no flag needed. Each side announces
-   its address and waits (up to `timeout_secs`) for the peer's. On success it
-   proceeds straight to hole punching; on timeout or error it logs the
-   reason and drops back to the manual prompt.
+   The exchange happens automatically — no flag needed. Each side
+   bootstraps to the DHT (the public Mainline routers by default, or the
+   `bootstrap_nodes` list), announces its address, and waits (up to
+   `timeout_secs`) for the peer's. On success it proceeds straight to hole
+   punching; on timeout or error it logs the reason and retries — switching
+   to the manual prompt requires an explicit `--manual` flag.
 
-### How it stays loop-safe and stale-safe
+### How it stays stale-safe
 
-Bots replying to bots can ping-pong forever, and `getUpdates` replays whatever
-is already queued. This implementation prevents both:
+- It **only ever writes its own record** under its own role's key; records
+  under the peer's key are only ever read, never modified — the two sides
+  can never clobber each other.
+- It **orders its own writes** by the mutable item's sequence number
+  (read-modify-write), so concurrent retries never lose an update.
+- It **rejects stale records by timestamp**: a record left over from a
+  previous run would otherwise be accepted as a peer address whose NAT
+  mapping is long gone. Records older than 10 minutes are ignored, and a
+  *fresh* announcement from a peer that started before us is still
+  accepted (future timestamps — the publisher's clock running ahead — are
+  fine too).
+- The **presence heartbeat** keeps a live peer's record fresh even while
+  the tunnel is up, so the record the peer reads always points at a live
+  socket; when the process exits, the record simply ages out.
+- **Roles are not negotiated** — you pick yours at setup (and the role
+  seeds the key derivation), so both sides always look in the right place.
+  A same-role pair times out loudly rather than tunneling incorrectly.
 
-- It **only ever sends its own address** and never auto-replies to incoming
-  `PTUN` messages. It re-announces each time it (re-)enters Telegram mode, so
-  a peer that started *after* the first send still sees it.
-- It **ignores its own echoes** (messages whose `from.id` is its own bot
-  id), so the reply it receives isn't treated as a new peer.
-- It only accepts a `PTUN` payload from the **specific peer bot id**
-  configured; messages from any other sender are discarded.
-- It **rejects stale announcements by message date.** A `PTUN` line left over
-  from a previous run would otherwise be accepted as a peer address whose NAT
-  mapping is long gone. The client tracks the highest `update_id` it has
-  consumed (via the `offset` parameter, so nothing is reprocessed) and only
-  accepts peer lines whose Telegram `date` is younger than 10 minutes —
-  anything older is ignored, and a *fresh* announcement from a peer that
-  started before us is still accepted.
-- It **drains the update backlog at startup.** `getUpdates` re-delivers every
-  unacknowledged update to a fresh consumer; consuming that backlog would
-  feed the registry `PTUN` lines from before this run. The watcher skips
-  them instead, so only lines that arrive *after* startup can move the
-  registry.
-- It **orders announcements** (`PTUN v2 <epoch> <seq> …`): a delayed or
-  reordered delivery — even one replayed from the peer's *previous* run —
-  is rejected by the registry gate instead of flipping the cached address
-  back to an outdated one, and a peer BYE clears the cache immediately.
-
-The payload format is `PTUN v2 <epoch> <seq> <ip:port>` (legacy `PTUN v1
-<ip:port>` is still accepted from older peers); anything not matching those
-prefixes is ignored. **Roles are not negotiated over Telegram** — you pick yours at
-setup, and the peer's `PTUN ROLE` line is cross-checked against it. A conflict
-(both sides picked the same role, which can never tunnel) is fatal at startup:
-the app refuses to proceed rather than burn a punch cycle and fail silently.
-Telegram only carries liveness, the role declaration, and the address.
+The record format is `<unix-ts> <ip:port> <role>`; anything else under the
+key (or nothing at all) is ignored until the deadline.
 
 ## Configuration reference (`config.toml`)
 
@@ -537,20 +516,19 @@ typing a key name wrong won't error out, so copy the shipped sample.
 | Key | Type | Default | Description |
 |-----|------|---------|-------------|
 | `stun_servers` | `["host:port", …]` | *(required, non-empty)* | STUN servers tried in order (hostnames OK, port defaults to 19302 if omitted). Each gets up to 3 s; the whole list is tried twice. |
-| `role` | `"client"` \| `"server"` | unset | **This machine's role** (v2). Optional: the `--role` flag wins over this key; when both are absent, the role is selected at the setup screen. The two sides must pick opposite roles — a conflict is fatal at startup. |
+| `role` | `"client"` \| `"server"` | unset | **This machine's role.** Optional: the `--role` flag wins over this key; when both are absent, the role is selected at the setup screen. The two sides must pick opposite roles — the role also seeds the DHT key derivation, so a same-role pair never finds each other's announcement. |
 | `punch_interval_ms` | `u64` | `500` | Milliseconds between outbound hole-punch packets. |
 | `punch_timeout_secs` | `u64` | `30` | Give up on hole punching after this long (the error includes how many packets were sent). |
 | `keep_alive_interval_secs` | `u64` | `5` | Seconds between QUIC keep-alive PING packets sent while the tunnel is idle. Idle NAT devices drop the port mapping of a silent connection, so these small PINGs keep the tunnel alive; `0` disables keep-alive (the tunnel then dies after the NAT's idle timeout, typically a few minutes). |
 | `local_tcp_listen_port` | `u16` | unset | **Read only if this machine is the client.** The `127.0.0.1` port that offers the tunnel (e.g. `12345`). Loopback only — never exposed to your LAN. |
 | `remote_target_addr` | `"ip:port"` | unset | **Read only if this machine is the server.** The private TCP target on *this* machine's network that tunneled traffic is delivered to (e.g. `"127.0.0.1:22"`). |
-| `[telegram].token` | `string` | unset | **This machine's bot API token.** Present in any usable `[telegram]` table; without it the exchange falls back to manual. |
-| `[telegram].peer_bot_id` | `i64` | unset | The **peer bot's** numeric id — the `chat_id` its `PTUN` messages are sent to. |
-| `[telegram].secret` | `string` | unset | The shared secret for the readiness handshake (`PTUN READY`). Both sides must use the same value; without it the table is treated as unusable and the exchange falls back to manual. |
-| `[telegram].timeout_secs` | `u64` | `120` | How long to wait for the peer bot's address before falling back to the manual prompt. |
-| `[telegram].announce_interval_secs` | `u64` | `20` | How often to re-announce our address (`PTUN v2 <epoch> <seq> <ip:port>`) while running — the presence heartbeat that keeps the peer's cached record of our address current (the Telegram layer's "DHT" beat). `0` disables the heartbeat. |
+| `[dht].secret` | `string` | unset | The shared secret for the DHT key derivation. Both sides must use the same value; without it the table is treated as unusable and the exchange falls back to manual. |
+| `[dht].timeout_secs` | `u64` | `120` | How long to wait for the peer's DHT record before retrying the exchange. |
+| `[dht].announce_interval_secs` | `u64` | `60` | How often to re-PUT our address while running — the presence heartbeat that keeps the record inside the peer's staleness gate. `0` disables the heartbeat. |
+| `[dht].bootstrap_nodes` | `["ip:port", …]` | public Mainline routers | Bootstrap nodes for the DHT (hostnames OK). Point at a private/local testnet for drills or airgapped setups. |
 
 The shipped sample `config.toml` (in the repo root) has the `role` key,
-both side keys, and the `[telegram]` table commented out with instructions;
+both side keys, and the `[dht]` table commented out with instructions;
 copy it and edit.
 
 ## CLI reference
@@ -563,11 +541,12 @@ Options:
       --role <ROLE>       This machine's role: client | server
                          (wins over the `role` config key; if neither is
                          set, you get the setup-screen picker)
-      --telegram          Force Telegram address exchange (requires a usable
-                         `[telegram]` table; errors early otherwise). This is
-                         the default when a usable table is configured.
+      --dht               Force the BitTorrent Mainline DHT exchange
+                         (requires a `[dht]` table with a `secret`; errors
+                         early otherwise). This is the default when a usable
+                         table is configured.
       --manual            Force the manual "type the peer address" prompt
-                         (alias: --no-telegram) — opts out of the default
+                         (CLI mode only) — opts out of the DHT default
       --tui               Show the live terminal UI (auto-enabled on a TTY)
       --no-tui            Force the plain log output, even on a TTY
       --verbose           Enable debug logging (RUST_LOG takes precedence if set)
@@ -581,7 +560,7 @@ Options:
 ```
 ┌ p2p-tunnel ──────────────────────────────────────────────────────────┐
 ┌ lifecycle ───────────────────────────────────────────────────────────┐
-│ ✓ STUN ── ⠹ EXCHANGE ── · PUNCH ── · ROLE ── · QUIC ── · TUNNEL      │
+│ ✓ STUN ── ⠹ EXCHANGE ── · PUNCH ── · QUIC ── · TUNNEL                │
 └──────────────────────────────────────────────────────────────────────┘
 ┌ connection ──────────────────────────────────────────────────────────┐
 │  you   185.235.254.56:33710                                          │
@@ -601,17 +580,16 @@ active, · pending, ✗ error), the connection panel shows both public
 addresses, the chosen role, the exchange mode, the configured port/target,
 and the fresh cert fingerprint, and the events panel is a scrolling log.
 The header turns green on `CONNECTED` and red on error (which also fills
-the events panel). Press **`q`** or **Esc** to abort; when a `[telegram]`
-table is configured, **`t`** toggles between Telegram and manual address
-exchange at any time (the status line shows the current mode).
+the events panel). Press **`q`** or **Esc** to abort. The exchange mode is
+resolved once at startup from the CLI flags + config and never changes at
+runtime — the manual prompt is a CLI-only mode.
 
 To the right of the main body (on terminals wide enough — 100+ columns —)
-is a **Telegram debug window** that shows a timestamped timeline of every
-event in the `telegram` module — each `getMe`/`sendMessage`/`getUpdates`
-round trip, the readiness handshake (and which side passed or timed out),
-role/address classification (and what got rejected), and the high-level
-pipeline events mirrored into it. The bot token and the shared secret
-are scrubbed out of every line before it is stored. Press **`d`** to hide
+is a **debug-log window** that shows a timestamped timeline of every
+event in the `dht` module — each bootstrap/publish/lookup step, record
+validation (and what got rejected), and the high-level pipeline events
+mirrored into it. The shared secret is scrubbed out of every line before
+it is stored. Press **`d`** to hide
 or show the window (the **`Ctrl-d`** key also toggles it while a prompt
 is being edited) and **`c`** to clear it. The debug lines are always
 kept in-process (bounded to the last 200 lines), even when the window is
@@ -623,10 +601,10 @@ logging is silenced so the stderr formatter never interleaves with the
 alternate screen; the TUI is the single source of truth. `RUST_LOG` is
 ignored in that case (the TUI is the output).
 
-The startup setup screen (role + setting + channel) runs first: pick the
-role, fill the setting, and hit Enter to validate. Fatal errors and a
-role conflict both re-open the screen — the operator always lands on a
-valid, mutually-consistent selection before the run proceeds.
+The startup setup screen (role + setting) runs first: pick the role, fill
+the setting, and hit Enter to validate. The screen shows the resolved
+exchange mode (dht / manual) as a read-only badge — the mode comes from the
+CLI flags and the config, never from the TUI.
 
 Logging levels (non-TUI path): `info` by default (the lines shown in the
 quick start), `--verbose` or `RUST_LOG=debug` for per-packet/per-round
@@ -721,11 +699,12 @@ Read this before using it anywhere sensitive.
   host key — and a MITM is detected.
 - **The local listener is loopback-only** (`127.0.0.1`), so devices on your
   LAN can't reach the tunnel port directly.
-- **Secrets travel only in the exchange path** — the shared secret used in the
-  readiness handshake is a config value, and only the two bot-to-bot channels
-  see it; the public address travels as a `PTUN v2` line whose payload is
-  just an epoch, a counter and an `ip:port`. The rest of the exchange
-  carries no keys.
+- **The shared secret never travels the network** — it only seeds the
+  SHA-256/ed25519 key derivation for the DHT records, so only the two
+  operators who share it can write (or find) each other's announcement.
+  The record payload itself is just a timestamp, an `ip:port` and a role;
+  the DHT storage nodes see the record's public key and that payload, never
+  the secret.
 - **Planned hardening:** certificate fingerprint pinning (a shared
   out-of-band secret checked automatically). Until that lands, treat this as
   a tunnel between two *known, mutually trusted* peers — like an ad-hoc SSH
@@ -739,7 +718,7 @@ Read this before using it anywhere sensitive.
 | `hole punching timed out after …s (sent N punch packets)` | Stale peer address (their NAT binding expired or their process restarted), or one side behind a **symmetric NAT** | Re-run *both* sides and exchange fresh addresses within the same session. If one side is on a mobile hotspot, expect failure (symmetric NAT). |
 | Punch succeeds, then `QUIC handshake` error | Middlebox interference, or the peer process exited mid-handshake | Retry on both sides. If persistent, a middlebox may be mangling the flow. |
 | `… is required for the … role` error at startup | Your config is missing the key for the role you picked | Add `remote_target_addr` (server role) or `local_tcp_listen_port` (client role) — easiest: set **both** in every config, per the [tip](#which-side-exposes-the-service). |
-| `role misconfiguration: …` at startup | Both sides picked the same role (e.g. both `client`) — a tunnel can never work | Fix one side's role (`--role` or the `role` key) and re-run; the setup screen reopens with the conflict shown. |
+| The exchange times out with no peer record ever found | Both sides picked the same role (the DHT keys are role-derived, so a same-role pair never finds each other), or the two configs use different `[dht].secret` values | Fix one side's role (`--role` or the `role` key) and/or make the secrets identical, then re-run. |
 | Tunnel up, but the target connection dies instantly (client sees EOF) | `remote_target_addr` isn't reachable from the server machine | Test locally on the server machine (`nc 127.0.0.1 22`); fix the target, then re-run. The server logs a `cannot reach target; closing stream` warning. |
 | `bind local TCP listener … (is the port already in use?)` | The local port is taken by another process (or a zombie previous run) | Pick another `local_tcp_listen_port`, or kill the old process. |
 | It worked once and never again | NAT bindings / public addresses are ephemeral; some NATs age out mappings quickly | The supervisor retries automatically — the tunnel re-negotiates on its own. If it never recovers, stale config or a dead peer is the likely cause: fix that, then re-run. |
@@ -774,24 +753,27 @@ General debug moves:
 
 ```sh
 cargo build                # compile
-cargo test                 # ~109 tests (105 unit + 4 integration)
+cargo test                 # ~101 tests (96 unit + 5 integration)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo run -- --verbose     # run with debug logging
 ```
 
 **Tests** cover STUN encode/parse (incl. edge cases: unknown attrs, wrong
-transaction IDs, v4/v6), punch timing/filtering/timeout, role validity and
-cross-check symmetry, cert/fingerprint construction, the bridge's copy +
-half-close semantics (via in-memory `tokio::io` streams), setup validation
-(role flag precedence, setting validation, exchange-mode resolution), and
-the supervisor's retry/backoff decisions, and — as integration tests — the
-full Telegram exchange against a local mock Bot API (`tests/telegram/mock_bot_api.py`,
-including stale-backlog rejection and the READY/ROLE handshake) plus TUI
-prompt round-trips through the event channel. By project decision there is
-deliberately **no loopback test of the QUIC server+client path** (one machine
-playing both roles is ambiguous); the real handshake is validated in
-two-machine tests.
+transaction IDs, v4/v6), punch timing/filtering/timeout, role validity,
+cert/fingerprint construction, the bridge's copy + half-close semantics
+(via in-memory `tokio::io` streams), setup validation (role flag precedence,
+setting validation, exchange-mode resolution), the supervisor's
+retry/backoff decisions, and — as unit tests — the DHT key derivation,
+announcement encode/decode (staleness gate, same-role rejection, malformed
+records) and bootstrap-list resolution. The integration tests
+(`tests/dht_exchange.rs`) run two `DhtRegistry` instances against a *local*
+mainline `Testnet` (three seeded nodes on 127.0.0.1 — no public routers):
+the two-way publish/lookup round trip, record supersession, and the
+silent-peer case; `tests/tui_prompt.rs` covers TUI prompt round-trips
+through the event channel. By project decision there is deliberately **no
+loopback test of the QUIC server+client path** (one machine playing both
+roles is ambiguous); the real handshake is validated in two-machine tests.
 
 **CI** (`.github/workflows/ci.yml`) runs on every push/PR: lint (fmt + clippy
 `-D warnings`), release build + tests on a Linux/macOS/Windows matrix, and a
@@ -803,13 +785,13 @@ iptables): a fake STUN server that *is* the NAT, a TCP echo target, and a
 probe client.
 
 **Local two-process drill** (`tests/drill/run_drill.sh`): wires two real
-`p2p-tunnel` processes over loopback — a loopback STUN reflector, a
-relay-style mock Bot API (`tests/drill/relay_bot_api.py`: botA ⇄ botB,
-real per-bot update streams with offset semantics), and a line-echo
-TCP target — and exercises bring-up, echo through the tunnel, the
-presence heartbeat (including that duplicate heartbeat announcements do
-*not* kill the tunnel), and a peer restart (new "public" address) with
-re-negotiation via the Telegram registry.
+`p2p-tunnel` processes over loopback — a loopback STUN reflector, a local
+DHT testnet (`examples/dht_testnet.rs`: three seeded mainline nodes on
+127.0.0.1, printed as `BOOTSTRAP` lines and fed to both configs as
+`bootstrap_nodes`), and a line-echo TCP target — and exercises bring-up,
+echo through the tunnel, the presence heartbeat (including that heartbeat
+re-PUTs do *not* kill the tunnel), and a peer restart (new "public"
+address + a fresh DHT record) with re-negotiation.
 
 ### Repository layout
 
@@ -822,16 +804,17 @@ re-negotiation via the Telegram registry.
 ├── config.toml                # sample configuration
 ├── PROGRESS.md                # implementation scratchpad — phase-by-phase state
 ├── README.md                  # this file
+├── examples/
+│   └── dht_testnet.rs         # local mainline DHT testnet for the drill/tests
 ├── tests/
-│   ├── telegram_exchange.rs   # integration test: full exchange vs. mock Bot API
+│   ├── dht_exchange.rs        # integration test: two registries over a local Testnet
 │   ├── tui_prompt.rs          # integration test: TUI prompt channel round-trip
-│   ├── telegram/mock_bot_api.py  # mock Telegram Bot API server for the exchange test
 │   ├── nat-sim/               # Phase 12 helpers: fake STUN/NAT, echo target, probe client
-│   └── drill/                 # local two-process drill: relay Bot API, loopback STUN, echo target, runner
+│   └── drill/                 # local two-process drill: loopback STUN, echo target, runner
 └── src/
     ├── main.rs                # boot, wiring, error hints
-    ├── supervisor.rs          # reconnect supervisor: one attempt = exchange → STUN → cross-check → punch → QUIC → tunnel
-    ├── setup.rs               # startup setup: role/setting/channel resolution + validation
+    ├── supervisor.rs          # reconnect supervisor: one attempt = exchange → STUN → punch → QUIC → tunnel
+    ├── setup.rs               # startup setup: role/setting resolution + validation
     ├── config.rs              # Config::load (serde/toml)
     ├── cli.rs                 # clap CLI + peer-address prompt/parsing
     ├── stun.rs                # manual RFC 5389 client (encode/parse/discover)
@@ -839,15 +822,14 @@ re-negotiation via the Telegram registry.
     ├── role.rs                # role validity + cross-check symmetry
     ├── quic.rs                # certs, verifier, endpoint, connect/accept
     ├── tunnel.rs              # TCP↔QUIC bridges (client + server sides)
-    ├── telegram.rs            # Telegram bot-to-bot signaling (READY + ROLE + address)
+    ├── dht.rs                 # Mainline DHT exchange: key derivation, records, registry, heartbeat
     ├── debug_log.rs           # bounded scrubbed ring buffer + tracing collector layer feeding the debug window
     ├── tui.rs                 # ratatui/crossterm render loop, setup screen, inline prompt editor, debug window
     └── tui_state.rs           # TUI state (phases, logs, setup form) shared via an event channel
 ```
 
-`tests/` is the cargo integration-test directory; `tests/nat-sim/`,
-`tests/telegram/` and `tests/drill/` hold Python helpers for the `.rs`
-tests there and for the manual drills.
+`tests/` is the cargo integration-test directory; `tests/nat-sim/` and
+`tests/drill/` hold Python helpers for the manual drills.
 
 The full development plan lives in `plan.md` (repo parent directory);
 `PROGRESS.md` tracks what is done and what the next phase needs.

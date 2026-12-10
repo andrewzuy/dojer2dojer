@@ -1,6 +1,6 @@
-//! Startup setup (v2): role selection + role-specific setting + channel.
+//! Startup setup: role selection + role-specific setting.
 //!
-//! The v2 orchestration resolves everything the run needs beyond the config
+//! The orchestration resolves everything the run needs beyond the config
 //! file *before* the supervisor loop starts, in priority order:
 //!
 //! 1. CLI flag (`--role`),
@@ -50,22 +50,24 @@ impl Setting {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Setup {
     pub role: Role,
-    /// Address-exchange mode for this run (Telegram is the default when the
-    /// `[telegram]` table is complete).
+    /// Address-exchange mode for this run (DHT is the default when the
+    /// `[dht]` table carries a secret). Resolved once from CLI + config — it
+    /// never changes at runtime.
     pub channel: ExchangeMode,
     pub setting: Setting,
 }
 
 /// The validated `Setup` wrapper for the S1 screen. The form's `submit` can
-/// only fail at validation time, so this conversion is infallible.
-pub fn validated_to_setup(vs: ValidatedSetup) -> Setup {
+/// only fail at validation time, so this conversion is infallible; `channel`
+/// is the CLI/config-resolved exchange mode (the screen never picks it).
+pub fn validated_to_setup(vs: ValidatedSetup, channel: ExchangeMode) -> Setup {
     let setting = match vs.setting {
         ValidatedSetting::Client(p) => Setting::Client(p),
         ValidatedSetting::Server(a) => Setting::Server(a),
     };
     Setup {
         role: vs.role,
-        channel: vs.channel,
+        channel,
         setting,
     }
 }
@@ -83,17 +85,12 @@ pub struct SetupInitial {
     pub port: Option<u16>,
     /// The server-facing service (config value) — pre-filled.
     pub target: Option<String>,
-    /// The address-exchange channel resolved from CLI/config.
-    pub channel: ExchangeMode,
-    /// Whether a working Telegram channel exists (arms the `t` toggle).
-    pub telegram_available: bool,
 }
 
 impl SetupInitial {
     /// Build the pre-fill from CLI + config — the same priority the plain
     /// path uses, so the S1 screen starts where the run would start.
     pub fn from_config(cli: &cli::Cli, cfg: &Config) -> Self {
-        let channel = resolve_channel(cli, cfg).unwrap_or(ExchangeMode::Manual);
         let role = cli
             .role
             .as_deref()
@@ -103,20 +100,12 @@ impl SetupInitial {
             role,
             port: cfg.local_tcp_listen_port,
             target: cfg.remote_target_addr.clone(),
-            channel,
-            telegram_available: channel == ExchangeMode::Telegram,
         }
     }
 
     /// The form the S1 screen starts with.
     pub fn setup_form(&self) -> SetupForm {
-        SetupForm::new(
-            self.role,
-            self.port,
-            self.target.as_deref(),
-            self.channel,
-            self.telegram_available,
-        )
+        SetupForm::new(self.role, self.port, self.target.as_deref())
     }
 }
 
@@ -184,7 +173,6 @@ pub fn prompt_role(
                     "Invalid role '{line}' — expected \"client\" or \"server\". Please try again."
                 );
             }
-            PromptOutcome::ModeToggled => continue,
             PromptOutcome::Aborted => return Err(SetupBail::Aborted),
             PromptOutcome::Eof => {
                 return Err(SetupBail::Fatal(
@@ -228,7 +216,6 @@ fn prompt_client_setting(
                     }
                 }
             }
-            PromptOutcome::ModeToggled => continue,
             PromptOutcome::Aborted => return Err(SetupBail::Aborted),
             PromptOutcome::Eof => {
                 return Err(SetupBail::Fatal(
@@ -260,7 +247,6 @@ fn prompt_server_setting(
                     }
                 }
             }
-            PromptOutcome::ModeToggled => continue,
             PromptOutcome::Aborted => return Err(SetupBail::Aborted),
             PromptOutcome::Eof => {
                 return Err(SetupBail::Fatal(
@@ -302,7 +288,8 @@ pub fn resolve_setting(
     }
 }
 
-/// Resolve the address-exchange channel for this run.
+/// Resolve the address-exchange mode for this run (DHT when a usable
+/// `[dht]` table exists, manual otherwise; `--manual` / `--dht` override).
 pub fn resolve_channel(cli: &cli::Cli, cfg: &Config) -> Result<ExchangeMode, SetupBail> {
     cli::resolve_exchange_mode(cli, cfg).map_err(SetupBail::Fatal)
 }
@@ -340,7 +327,6 @@ pub fn setup_tui(
         return outcome.map(|s| {
             SetupOutcome::Submit(ValidatedSetup {
                 role: s.role,
-                channel: s.channel,
                 setting: match s.setting {
                     Setting::Client(p) => ValidatedSetting::Client(p),
                     Setting::Server(a) => ValidatedSetting::Server(a),
@@ -432,7 +418,7 @@ mod tests {
             local_tcp_listen_port: port,
             remote_target_addr: target.map(str::to_string),
             role: role.map(str::to_string),
-            telegram: None,
+            dht: None,
         }
     }
 
@@ -440,7 +426,7 @@ mod tests {
         cli::Cli {
             config: std::path::PathBuf::from("config.toml"),
             verbose: false,
-            telegram: false,
+            dht: false,
             manual: false,
             role: role.map(str::to_string),
             tui: false,
