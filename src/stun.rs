@@ -244,6 +244,56 @@ pub async fn discover_public_addr(
     ))
 }
 
+/// Refresh this socket's NAT mapping and public address — the keep-warm
+/// companion to [`discover_public_addr`].
+///
+/// Sends a Binding Request from `socket` to each server in order (at most two
+/// servers are tried, so a dead STUN list cannot stall the caller for long),
+/// with a short per-attempt timeout, and returns the first mapped address
+/// that answers. Unlike discovery this never fails the caller: `None` means
+/// no server answered — the requests were still *sent*, so an answerless
+/// round still refreshed the NAT mapping (a lost response does not mean the
+/// mapping died). Callers use it to (a) keep an idle socket's mapping alive
+/// while they wait on something else, and (b) notice a re-mapped port before
+/// publishing/punching on a stale one.
+pub async fn refresh_public_addr(socket: &UdpSocket, servers: &[String]) -> Option<SocketAddr> {
+    const REFRESH_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(2);
+    const MAX_SERVERS_TRIED: usize = 2;
+    let txn: [u8; 12] = rand::random();
+    let req = encode_binding_request(&txn);
+    let mut tried = 0usize;
+    'servers: for server in servers {
+        let Ok(addrs) = resolve_server(server).await else {
+            warn!(server, "cannot resolve STUN server (refresh)");
+            continue;
+        };
+        for server_addr in addrs {
+            tried += 1;
+            match tokio::time::timeout(
+                REFRESH_ATTEMPT_TIMEOUT,
+                send_and_wait(socket, server_addr, &req, &txn),
+            )
+            .await
+            {
+                Ok(Ok(public_addr)) => {
+                    debug!(%server_addr, %public_addr, "STUN refresh answered");
+                    return Some(public_addr);
+                }
+                Ok(Err(e)) => debug!(%server_addr, error = %e, "STUN refresh failed"),
+                Err(_) => debug!(
+                    %server_addr,
+                    timeout_secs = REFRESH_ATTEMPT_TIMEOUT.as_secs(),
+                    "STUN refresh timed out"
+                ),
+            }
+            if tried >= MAX_SERVERS_TRIED {
+                break 'servers;
+            }
+        }
+    }
+    None
+}
+
 /// Resolve a `"host:port"` (or bare `"host"`, defaulting to port 19302) STUN
 /// server to concrete socket addresses. Numeric literals work too.
 async fn resolve_server(server: &str) -> anyhow::Result<Vec<SocketAddr>> {
@@ -423,5 +473,53 @@ mod tests {
         resp[0..2].copy_from_slice(&MSG_BINDING_ERROR.to_be_bytes());
         let err = parse_binding_response(&resp, &txn).unwrap_err();
         assert!(matches!(err, StunError::Rejected { .. }));
+    }
+
+    #[tokio::test]
+    async fn refresh_returns_the_mapped_address_when_a_server_answers() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let server_addr = server.local_addr().unwrap();
+
+        // Tiny STUN responder: read one Binding Request, answer with an
+        // XOR-MAPPED-ADDRESS for a fake public address.
+        let responder = tokio::spawn(async move {
+            let mut buf = [0u8; 64];
+            let Ok((n, from)) = server.recv_from(&mut buf).await else {
+                return;
+            };
+            if n < 20 {
+                return;
+            }
+            let txn: [u8; 12] = buf[8..20].try_into().unwrap();
+            let resp = make_response(
+                &txn,
+                ATTR_XOR_MAPPED_ADDRESS,
+                &xor_mapped_value_v4(Ipv4Addr::new(203, 0, 113, 7), 42424),
+            );
+            let _ = server.send_to(&resp, from).await;
+        });
+
+        let got = refresh_public_addr(&socket, &[server_addr.to_string()])
+            .await
+            .expect("the fake server answers, so the refresh must return an address");
+        assert_eq!(got.port(), 42424);
+        assert_eq!(got.ip(), Ipv4Addr::new(203, 0, 113, 7));
+        responder.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn refresh_returns_none_when_no_server_answers() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        // 127.0.0.1:9 (discard) never answers; the request is still sent —
+        // that is the point of a keep-warm refresh.
+        let started = std::time::Instant::now();
+        let got = refresh_public_addr(&socket, &["127.0.0.1:9".to_string()]).await;
+        assert!(got.is_none());
+        assert!(
+            started.elapsed() < Duration::from_secs(10),
+            "the refresh must stay bounded, took {:?}",
+            started.elapsed()
+        );
     }
 }
