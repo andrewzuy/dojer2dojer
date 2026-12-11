@@ -3,8 +3,11 @@
 //! One attempt = address exchange (BitTorrent Mainline DHT, or the manual
 //! prompt when the operator chose it) → STUN → hole punch → QUIC handshake →
 //! tunnel. On tunnel loss — the connection closing, a STUN/punch/handshake
-//! failure — the supervisor backs off and re-negotiates everything from
-//! scratch (the NAT bindings and the peer process are stale).
+//! failure — the supervisor backs off and re-negotiates: the PEER is stale
+//! (its process may be gone), but OUR tunnel socket, NAT mapping and
+//! announced address live for the whole app — rebinding per attempt would
+//! announce an address that is already one attempt stale, and both sides
+//! could end up punching each other's dead sockets forever.
 //! - The exchange mode never changes on its own: a DHT failure is a retryable
 //!   error the supervisor backs off on — manual mode is entered only by
 //!   explicit operator desire (the `--manual` CLI flag).
@@ -39,6 +42,7 @@
 //!   non-zero exit.
 
 use std::net::SocketAddr;
+use std::os::fd::{AsRawFd, FromRawFd};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -62,6 +66,20 @@ const BASE_BACKOFF_SECS: u64 = 2;
 const MAX_BACKOFF_SECS: u64 = 30;
 /// A tunnel up for at least this long resets the backoff clock.
 const STABLE_SECS: u64 = 30;
+
+/// A fresh owner of a UDP socket's fd, via `dup()`. Both fds refer to the
+/// SAME underlying socket — same local port, same NAT mapping — so a clone
+/// can be handed to quinn (std) or tokio while the master stays alive for
+/// the next attempt.
+fn dup_udp_socket(master: &std::net::UdpSocket) -> std::io::Result<std::net::UdpSocket> {
+    let dup = unsafe { libc::dup(master.as_raw_fd()) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    // SAFETY: `dup` returned a fresh, valid fd referring to the same socket;
+    // ownership transfers to the returned UdpSocket.
+    Ok(unsafe { std::net::UdpSocket::from_raw_fd(dup) })
+}
 
 /// No negotiation phase may sit idle longer than this: a wait longer than
 /// the window re-PUTs our DHT record and re-queries the peer's, so a lost
@@ -107,6 +125,31 @@ struct AttemptReport {
     peer_addr: Option<SocketAddr>,
 }
 
+/// The app-lifetime tunnel socket: the std `master` stays alive for the whole
+/// run, `async_fd` is a tokio-registered dup clone (punch/STUN), and each
+/// QUIC endpoint gets its own std dup of the master fd. All of them are the
+/// SAME underlying UDP socket — one local port, one NAT mapping.
+struct TunnelSocket {
+    master: std::net::UdpSocket,
+    async_fd: tokio::net::UdpSocket,
+}
+
+/// DHT session state shared across attempts: the node (created lazily, its
+/// routing table survives) and, in DHT mode, the announced address.
+struct DhtSession {
+    registry: Option<DhtRegistry>,
+    state: Option<DhtAddrState>,
+}
+
+/// The announced public address and when it was discovered — kept across
+/// attempts (DHT mode): the tunnel socket lives for the whole app, so one
+/// NAT mapping and one address serve every attempt. Re-discovery only
+/// happens once the address ages past [`STUN_ADDRESS_TTL`].
+struct DhtAddrState {
+    public_addr: SocketAddr,
+    discovered_at: Instant,
+}
+
 /// The startup-setup + supervisor loop.
 pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> {
     // ── Startup setup: role + setting, before the loop. ──
@@ -128,9 +171,27 @@ pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> 
     };
     emit_selected_role(ui, &setup);
 
-    // The DHT node lives for the whole app: one client-mode node is shared
-    // across attempts and created lazily on the first DHT attempt.
-    let mut registry: Option<DhtRegistry> = None;
+    // DHT session state (the node + the announced address) lives for the
+    // whole app — see [`DhtSession`].
+    let mut dht = DhtSession {
+        registry: None,
+        state: None,
+    };
+
+    // ONE tunnel socket for the whole app: its NAT mapping — and the public
+    // address announced to the peer — stays stable across attempts. The
+    // punch/STUN phases run on a tokio clone, quinn on a std clone (both
+    // `dup`s of the master fd), so the address in the DHT record is always
+    // the address the next attempt really appears from.
+    let master = std::net::UdpSocket::bind("0.0.0.0:0").context("binding UDP socket")?;
+    let async_fd = dup_udp_socket(&master).context("duplicating the tunnel socket")?;
+    // tokio only registers non-blocking fds.
+    async_fd
+        .set_nonblocking(true)
+        .context("setting the socket clone non-blocking")?;
+    let async_fd = tokio::net::UdpSocket::from_std(async_fd)
+        .context("registering the tunnel socket clone with tokio")?;
+    let tunnel = TunnelSocket { master, async_fd };
 
     // Manual-mode state: the last peer address the operator gave us, and the
     // number of consecutive punch failures since that address was freshly
@@ -173,7 +234,17 @@ pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> 
             None
         };
 
-        match run_attempt(cfg, &setup, ui, &mut registry, reuse_addr, prev_addr_hint).await {
+        match run_attempt(
+            cfg,
+            &setup,
+            ui,
+            &mut dht,
+            &tunnel,
+            reuse_addr,
+            prev_addr_hint,
+        )
+        .await
+        {
             Ok(report) => {
                 let AttemptReport {
                     outcome,
@@ -271,51 +342,38 @@ async fn run_attempt(
     cfg: &Config,
     setup: &Setup,
     ui: &TuiHandle,
-    registry: &mut Option<DhtRegistry>,
+    dht: &mut DhtSession,
+    tunnel: &TunnelSocket,
     reuse_addr: Option<SocketAddr>,
     prev_addr_hint: Option<SocketAddr>,
 ) -> anyhow::Result<AttemptReport> {
-    // 1. Fresh UDP socket — NAT bindings and the peer process are stale per
-    // attempt, so the socket (and its own public address) are re-created.
-    let socket = tokio::net::UdpSocket::bind("0.0.0.0:0")
-        .await
-        .context("binding UDP socket")?;
-
-    // 2. Address exchange — the Mainline DHT (or the operator-chosen manual
+    // 1. Address exchange — the Mainline DHT (or the operator-chosen manual
     // prompt). A DHT failure is a retryable error — it never switches the run
-    // to manual mode on its own.
-    let (_public_addr, peer_addr) = match resolve_addrs(
-        cfg,
-        setup,
-        &socket,
-        ui,
-        registry,
-        reuse_addr,
-        prev_addr_hint,
-    )
-    .await
-    {
-        Ok(x) => x,
-        Err(e) => {
-            if ui.aborted() || error_says_aborted(&e) {
+    // to manual mode on its own. The socket is the app-lifetime one (see
+    // `run`): the announced address stays valid for the peer.
+    let (_public_addr, peer_addr) =
+        match resolve_addrs(cfg, setup, ui, dht, tunnel, reuse_addr, prev_addr_hint).await {
+            Ok(x) => x,
+            Err(e) => {
+                if ui.aborted() || error_says_aborted(&e) {
+                    return Ok(AttemptReport {
+                        outcome: AttemptOutcome::Abort,
+                        tunnel_up_for: Duration::ZERO,
+                        peer_addr: None,
+                    });
+                }
+                if error_says_eof(&e) {
+                    // Non-interactive Eof: the operator must configure stdin or a
+                    // peer address is required — fatal, no retry.
+                    return Err(e);
+                }
                 return Ok(AttemptReport {
-                    outcome: AttemptOutcome::Abort,
+                    outcome: AttemptOutcome::Retry(format!("address exchange failed: {e:#}")),
                     tunnel_up_for: Duration::ZERO,
                     peer_addr: None,
                 });
             }
-            if error_says_eof(&e) {
-                // Non-interactive Eof: the operator must configure stdin or a
-                // peer address is required — fatal, no retry.
-                return Err(e);
-            }
-            return Ok(AttemptReport {
-                outcome: AttemptOutcome::Retry(format!("address exchange failed: {e:#}")),
-                tunnel_up_for: Duration::ZERO,
-                peer_addr: None,
-            });
-        }
-    };
+        };
 
     if ui.aborted() {
         return Ok(AttemptReport {
@@ -331,7 +389,7 @@ async fn run_attempt(
 
     // 3. Hole punch. A punch failure stays transient — the supervisor retries.
     ui.emit(TuiEvent::Phase(Phase::Punch, PhaseStatus::Active));
-    let punch_target = match punch_with_abort(&socket, peer_addr, cfg, ui).await {
+    let punch_target = match punch_with_abort(&tunnel.async_fd, peer_addr, cfg, ui).await {
         Ok(target) => {
             ui.emit(TuiEvent::Phase(Phase::Punch, PhaseStatus::Done));
             target
@@ -361,9 +419,10 @@ async fn run_attempt(
     // 5. QUIC endpoint on the punched socket.
     let keep_alive = (cfg.keep_alive_interval_secs > 0)
         .then(|| Duration::from_secs(cfg.keep_alive_interval_secs));
-    let std_socket = socket
-        .into_std()
-        .context("converting the punched UDP socket for quinn")?;
+    // A std clone of the master fd for quinn — the master survives for the
+    // next attempt (same NAT mapping, same announced address).
+    let std_socket =
+        dup_udp_socket(&tunnel.master).context("duplicating the tunnel socket for quinn")?;
     let server_config = match setup.role {
         Role::Server => Some(quic::build_server_config(cert_chain, key, keep_alive)?),
         Role::Client => None,
@@ -568,17 +627,17 @@ async fn punch_with_abort(
 async fn resolve_addrs(
     cfg: &Config,
     setup: &Setup,
-    socket: &tokio::net::UdpSocket,
     ui: &TuiHandle,
-    registry: &mut Option<DhtRegistry>,
+    dht: &mut DhtSession,
+    tunnel: &TunnelSocket,
     reuse_addr: Option<SocketAddr>,
     prev_addr_hint: Option<SocketAddr>,
 ) -> anyhow::Result<(SocketAddr, SocketAddr)> {
     match setup.channel {
         ExchangeMode::Manual => {
-            resolve_addrs_manual(cfg, socket, ui, reuse_addr, prev_addr_hint).await
+            resolve_addrs_manual(cfg, &tunnel.async_fd, ui, reuse_addr, prev_addr_hint).await
         }
-        ExchangeMode::Dht => resolve_addrs_dht(cfg, setup, socket, ui, registry).await,
+        ExchangeMode::Dht => resolve_addrs_dht(cfg, setup, ui, dht, tunnel).await,
     }
 }
 
@@ -594,9 +653,9 @@ async fn resolve_addrs(
 async fn resolve_addrs_dht(
     cfg: &Config,
     setup: &Setup,
-    socket: &tokio::net::UdpSocket,
     ui: &TuiHandle,
-    registry: &mut Option<DhtRegistry>,
+    dht: &mut DhtSession,
+    tunnel: &TunnelSocket,
 ) -> anyhow::Result<(SocketAddr, SocketAddr)> {
     let dht_cfg = cfg
         .dht
@@ -606,7 +665,7 @@ async fn resolve_addrs_dht(
     // Lazily initialize the shared DHT node. On failure, surface a retryable
     // error — the slot stays empty so the NEXT attempt retries the init (a
     // transient bootstrap failure must not permanently disable the exchange).
-    if registry.is_none() {
+    if dht.registry.is_none() {
         match DhtRegistry::start(dht_cfg, setup.role).await {
             Ok(r) => {
                 info!("exchanging addresses over the Mainline DHT…");
@@ -614,7 +673,7 @@ async fn resolve_addrs_dht(
                     tui::LogLevel::Info,
                     "exchanging addresses over the Mainline DHT…".into(),
                 ));
-                *registry = Some(r);
+                dht.registry = Some(r);
             }
             Err(e) => {
                 let msg = format!("DHT unavailable ({e:#}) — retrying the exchange.");
@@ -625,22 +684,47 @@ async fn resolve_addrs_dht(
         }
     }
 
-    // (1) STUN — our public address goes into the DHT record. Retried within
-    // the attempt (a single bad sweep must not fail the run); a final failure
-    // surfaces as a retryable exchange error.
+    // (1) STUN — our public address goes into the DHT record. Full discovery
+    // only on the FIRST attempt: the socket lives for the whole app, so its
+    // NAT mapping and address are reused across attempts while they are
+    // within [`STUN_ADDRESS_TTL`]. Aged addresses are re-queried with a
+    // refresh (the old address is kept when no STUN server answers).
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Active));
-    let mut public_addr = discover_public_addr_retried(socket, &cfg.stun_servers, ui).await?;
-    // The address is trusted for [`STUN_ADDRESS_TTL`] from this moment.
-    let mut stun_at = Instant::now();
-    info!(%public_addr, "discovered public address");
-    ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
+    let aged = dht
+        .state
+        .as_ref()
+        .is_none_or(|s| s.discovered_at.elapsed() >= STUN_ADDRESS_TTL);
+    if aged {
+        let public_addr =
+            discover_public_addr_retried(&tunnel.async_fd, &cfg.stun_servers, ui).await?;
+        info!(%public_addr, "discovered public address");
+        ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
+        dht.state = Some(DhtAddrState {
+            public_addr,
+            discovered_at: Instant::now(),
+        });
+    } else if let Some(fresh) = refresh_public_addr(&tunnel.async_fd, &cfg.stun_servers).await
+        && let Some(s) = dht.state.as_mut()
+    {
+        if fresh != s.public_addr {
+            info!(old = %s.public_addr, new = %fresh, "public address changed — re-announcing");
+        }
+        s.public_addr = fresh;
+        s.discovered_at = Instant::now();
+        ui.emit(TuiEvent::OwnAddr(fresh.to_string()));
+    }
+    let mut public_addr = dht
+        .state
+        .as_ref()
+        .expect("dht_state initialized above")
+        .public_addr;
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Done));
 
     // (2) Publish our announcement — with the presence heartbeat armed, so
     // the record stays fresh for the life of the process.
     let interval = Duration::from_secs(dht_cfg.announce_interval_secs);
     {
-        let reg = registry.as_mut().expect("registry initialized above");
+        let reg = dht.registry.as_mut().expect("registry initialized above");
         if let Err(e) = reg.publish(public_addr, setup.role).await {
             if ui.aborted() {
                 return Err(anyhow::anyhow!("aborted by the user"));
@@ -648,7 +732,10 @@ async fn resolve_addrs_dht(
             let msg = format!("DHT announce failed ({e:#}) — retrying the exchange.");
             eprintln!("{msg}");
             ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
-            *registry = None;
+            // The DHT node SURVIVES a failed publish: its routing table is
+            // the expensive part, and the failure is usually transient
+            // (storage divergence, one flaky peer). The next attempt just
+            // re-PUTs.
             return Err(anyhow::anyhow!("DHT announce failed: {e:#}"));
         }
         reg.arm_heartbeat(public_addr, setup.role, interval);
@@ -665,7 +752,7 @@ async fn resolve_addrs_dht(
             return Err(anyhow::anyhow!("aborted by the user"));
         }
         let outcome = {
-            let reg = registry.as_ref().expect("registry initialized above");
+            let reg = dht.registry.as_ref().expect("registry initialized above");
             reg.lookup_peer(setup.role).await
         };
         match outcome {
@@ -678,25 +765,37 @@ async fn resolve_addrs_dht(
                 // onto it) before handing over. A failed refresh is not fatal
                 // — the mapping is best-effort, and the punch's own packets
                 // keep it warm.
-                if stun_at.elapsed() >= STUN_ADDRESS_TTL
-                    && let Some(fresh) = refresh_public_addr(socket, &cfg.stun_servers).await
-                    && fresh != public_addr
+                let aged = dht
+                    .state
+                    .as_ref()
+                    .is_none_or(|s| s.discovered_at.elapsed() >= STUN_ADDRESS_TTL);
+                if aged
+                    && let Some(fresh) =
+                        refresh_public_addr(&tunnel.async_fd, &cfg.stun_servers).await
                 {
-                    info!(
-                        old = %public_addr,
-                        new = %fresh,
-                        "public address changed during the exchange — re-publishing"
-                    );
-                    let reg = registry.as_mut().expect("registry initialized above");
-                    if let Err(e) = reg.publish(fresh, setup.role).await {
-                        warn!(
-                            error = %format!("{e:#}"),
-                            "re-publish after the address change failed — punching on the new address anyway"
-                        );
+                    if let Some(s) = dht.state.as_mut() {
+                        s.discovered_at = Instant::now();
                     }
-                    reg.arm_heartbeat(fresh, setup.role, interval);
-                    public_addr = fresh;
-                    ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
+                    if fresh != public_addr {
+                        info!(
+                            old = %public_addr,
+                            new = %fresh,
+                            "public address changed during the exchange — re-publishing"
+                        );
+                        let reg = dht.registry.as_mut().expect("registry initialized above");
+                        if let Err(e) = reg.publish(fresh, setup.role).await {
+                            warn!(
+                                error = %format!("{e:#}"),
+                                "re-publish after the address change failed — punching on the new address anyway"
+                            );
+                        }
+                        reg.arm_heartbeat(fresh, setup.role, interval);
+                        public_addr = fresh;
+                        if let Some(s) = dht.state.as_mut() {
+                            s.public_addr = fresh;
+                        }
+                        ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
+                    }
                 }
                 ui.emit(TuiEvent::Phase(Phase::Exchange, PhaseStatus::Done));
                 return Ok((public_addr, announcement.addr));
@@ -706,7 +805,7 @@ async fn resolve_addrs_dht(
                 let msg = format!("DHT lookup failed ({e:#}) — retrying the exchange.");
                 eprintln!("{msg}");
                 ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
-                *registry = None;
+                // The node survives a failed lookup — see the publish path.
                 return Err(anyhow::anyhow!("DHT lookup failed: {e:#}"));
             }
         }
@@ -738,28 +837,34 @@ async fn resolve_addrs_dht(
         // catches a re-mapped port, so the record we re-announce is the
         // address the punch phase will really appear from. Inside the TTL
         // window the address is trusted as-is.
-        if stun_at.elapsed() >= STUN_ADDRESS_TTL
-            && let Some(fresh) = refresh_public_addr(socket, &cfg.stun_servers).await
+        let aged = dht
+            .state
+            .as_ref()
+            .is_none_or(|s| s.discovered_at.elapsed() >= STUN_ADDRESS_TTL);
+        if aged
+            && let Some(fresh) = refresh_public_addr(&tunnel.async_fd, &cfg.stun_servers).await
+            && let Some(s) = dht.state.as_mut()
         {
-            stun_at = Instant::now();
-            if fresh != public_addr {
+            s.discovered_at = Instant::now();
+            if fresh != s.public_addr {
                 info!(
-                    old = %public_addr,
+                    old = %s.public_addr,
                     new = %fresh,
                     "public address changed — re-announcing the new one"
                 );
+                s.public_addr = fresh;
                 public_addr = fresh;
-                let reg = registry.as_mut().expect("registry initialized above");
+                let reg = dht.registry.as_mut().expect("registry initialized above");
                 reg.arm_heartbeat(public_addr, setup.role, interval);
                 ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
             }
         }
-        let reg = registry.as_mut().expect("registry initialized above");
+        let reg = dht.registry.as_mut().expect("registry initialized above");
         if let Err(e) = reg.publish(public_addr, setup.role).await {
             let msg = format!("DHT re-announce failed ({e:#}) — retrying the exchange.");
             eprintln!("{msg}");
             ui.emit(TuiEvent::Log(tui::LogLevel::Warn, msg));
-            *registry = None;
+            // The node survives a failed re-announce — see the publish path.
             return Err(anyhow::anyhow!("DHT re-announce failed: {e:#}"));
         }
     }

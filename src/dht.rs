@@ -31,11 +31,11 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, bail};
-use mainline::{Dht, MutableItem, SigningKey, async_dht::AsyncDht, errors::PutMutableError};
+use mainline::{Dht, MutableItem, SigningKey, async_dht::AsyncDht};
 use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
@@ -148,21 +148,28 @@ fn now_unix() -> i64 {
         .unwrap_or(0)
 }
 
+/// Wall-clock milliseconds — the source of the record's sequence numbers.
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 /// The DHT node + our derived keys + the presence heartbeat, shared across
 /// all supervisor attempts of one run.
 pub struct DhtRegistry {
     dht: mainline::async_dht::AsyncDht,
     signing_key: SigningKey,
-    own_public: [u8; 32],
     peer_public: [u8; 32],
-    /// Serializes our own writes to the DHT record. The supervisor's
-    /// attempt loop and the presence heartbeat both re-PUT our announcement
-    /// (read-modify-write on the sequence number); without the lock their
-    /// reads interleave and one of the two PUTs loses the storage nodes'
-    /// CAS check. Only THIS process writes under our key, so the lock makes
-    /// CAS conflicts between our own writers impossible (the retry loop in
-    /// [`put_announcement`] stays as a backstop for foreign writes).
+    /// Serializes our own writes to the DHT record (the supervisor's attempt
+    /// loop and the presence heartbeat both re-PUT it). Only THIS process
+    /// writes under our key — the key is derived from secret + role — so the
+    /// lock makes the sequence number strictly monotonic across writers.
     write_lock: std::sync::Arc<Mutex<()>>,
+    /// The last sequence number written, so [`now_ms`] can never go
+    /// backwards for a reader (e.g. an NTP step) and wedge the record.
+    last_seq: std::sync::Arc<AtomicI64>,
     heartbeat: Option<Heartbeat>,
 }
 
@@ -191,8 +198,10 @@ impl DhtRegistry {
         debug!("starting the DHT node (client mode)…");
         let mut builder = Dht::builder();
         if !cfg.bootstrap_nodes.is_empty() {
+            // EXTRA to the crate's default routers, not a replacement: a
+            // single throttled or down router must not starve the bootstrap.
             let nodes = resolve_bootstrap_nodes(&cfg.bootstrap_nodes).await?;
-            builder.bootstrap(&nodes);
+            builder.extra_bootstrap(&nodes);
         }
         let dht = tokio::task::spawn_blocking(move || builder.build())
             .await
@@ -215,14 +224,13 @@ impl DhtRegistry {
         info!("DHT node bootstrapped — exchanging addresses over the Mainline DHT");
 
         let signing_key = signing_key(&cfg.secret, role);
-        let own_public = signing_key.verifying_key().to_bytes();
         let peer_public = public_key(&cfg.secret, role.opposite());
         Ok(Self {
             dht,
             signing_key,
-            own_public,
             peer_public,
             write_lock: std::sync::Arc::new(Mutex::new(())),
+            last_seq: std::sync::Arc::new(AtomicI64::new(0)),
             heartbeat: None,
         })
     }
@@ -232,27 +240,25 @@ impl DhtRegistry {
     /// always goes through [`DhtRegistry::start`].
     pub fn from_dht(dht: mainline::async_dht::AsyncDht, cfg: &DhtConfig, role: Role) -> Self {
         let signing_key = signing_key(&cfg.secret, role);
-        let own_public = signing_key.verifying_key().to_bytes();
         let peer_public = public_key(&cfg.secret, role.opposite());
         Self {
             dht,
             signing_key,
-            own_public,
             peer_public,
             write_lock: std::sync::Arc::new(Mutex::new(())),
+            last_seq: std::sync::Arc::new(AtomicI64::new(0)),
             heartbeat: None,
         }
     }
 
-    /// PUT our announcement under our own key (read-modify-write on the
-    /// sequence number, per the crate's lost-update guidance, serialized
-    /// against the heartbeat via [`Self::write_lock`]). A failure is
-    /// retryable — the caller re-PUTs on its next slice.
+    /// PUT our announcement under our own key (time-based sequence number,
+    /// serialized against the heartbeat via [`Self::write_lock`]). A failure
+    /// is retryable — the caller re-PUTs on its next slice.
     pub async fn publish(&self, addr: SocketAddr, role: Role) -> anyhow::Result<()> {
         put_announcement(
             &self.dht,
             &self.signing_key,
-            &self.own_public,
+            &self.last_seq,
             &self.write_lock,
             &encode_announcement(addr, role, now_unix()),
         )
@@ -299,7 +305,7 @@ impl DhtRegistry {
         let task_stop = Arc::clone(&stop);
         let dht = self.dht.clone();
         let signing_key = self.signing_key.clone();
-        let own_public = self.own_public;
+        let last_seq = std::sync::Arc::clone(&self.last_seq);
         let write_lock = std::sync::Arc::clone(&self.write_lock);
         let join = tokio::spawn(async move {
             loop {
@@ -308,7 +314,7 @@ impl DhtRegistry {
                     break;
                 }
                 let value = encode_announcement(addr, role, now_unix());
-                match put_announcement(&dht, &signing_key, &own_public, &write_lock, &value).await {
+                match put_announcement(&dht, &signing_key, &last_seq, &write_lock, &value).await {
                     Ok(_) => debug!(%addr, "heartbeat re-announced our address on the DHT"),
                     Err(e) => debug!(
                         error = %format!("{e:#}"),
@@ -321,51 +327,34 @@ impl DhtRegistry {
     }
 }
 
-/// How many times a write-conflict (CAS) failure re-reads and retries before
-/// surfacing. The registry's [`DhtRegistry::write_lock`] makes conflicts
-/// between OUR OWN writers impossible; this is the backstop for a foreign
-/// writer racing us (the crate's documented remedy: re-read, bump, retry).
-const CAS_RETRIES: u32 = 3;
-
-/// PUT one announcement under a role's key — read-modify-write on the
-/// sequence number, per the crate's lost-update guidance. The whole write is
-/// serialized against our other writers via `write_lock`; a CAS conflict (a
-/// foreign write landed between our read and our PUT) re-reads and retries
-/// up to [`CAS_RETRIES`] times before surfacing.
+/// PUT one announcement under a role's key.
+///
+/// The sequence number is wall-clock milliseconds, kept strictly increasing
+/// per process (under `write_lock`, immune to an NTP step). Per BEP 44 a
+/// storage node accepts a write whenever `incoming seq > stored seq`, so a
+/// huge time-based seq is accepted EVERYWHERE — including by stale replicas
+/// left by earlier runs with diverged seqs.
+///
+/// The old read-modify-write-with-CAS loop could not recover from that
+/// divergence: its re-read saw the majority replica's seq while a straggler
+/// node kept rejecting the PUT, so publishes failed forever with
+/// "CAS check failed". Only THIS process writes under a given key (derived
+/// from secret + role), so there is no lost-update risk to guard against.
+/// A failure here is retryable — the caller re-PUTs on its next slice.
 async fn put_announcement(
     dht: &AsyncDht,
     key: &SigningKey,
-    own_public: &[u8; 32],
+    last_seq: &AtomicI64,
     write_lock: &Mutex<()>,
     value: &[u8],
 ) -> anyhow::Result<()> {
     let _guard = write_lock.lock().await;
-    let mut last_err: Option<anyhow::Error> = None;
-    for attempt in 1..=CAS_RETRIES.max(1) {
-        let most_recent = dht.get_mutable_most_recent(own_public, None).await;
-        let (item, cas) = match most_recent {
-            Some(m) => (
-                MutableItem::new(key.clone(), value, m.seq() + 1, None),
-                Some(m.seq()),
-            ),
-            None => (MutableItem::new(key.clone(), value, 1, None), None),
-        };
-        match dht.put_mutable(item, cas).await {
-            Ok(_) => return Ok(()),
-            Err(e) => {
-                let retryable =
-                    matches!(e, PutMutableError::Concurrency(_)) && attempt < CAS_RETRIES;
-                if retryable {
-                    debug!(attempt, "write conflict (CAS) — re-reading and retrying");
-                    last_err = Some(anyhow::anyhow!(e));
-                    continue;
-                }
-                return Err(anyhow::anyhow!(e)).context("PUT announcement to the DHT");
-            }
-        }
-    }
-    // Only reachable if every attempt hit a retryable CAS conflict.
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("PUT announcement failed")))
+    let seq = now_ms().max(last_seq.load(Ordering::Relaxed) + 1);
+    last_seq.store(seq, Ordering::Relaxed);
+    let item = MutableItem::new(key.clone(), value, seq, None);
+    dht.put_mutable(item, None)
+        .await
+        .map(|_| ())
         .context("PUT announcement to the DHT")
 }
 
