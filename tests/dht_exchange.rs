@@ -31,6 +31,9 @@ fn test_cfg(bootstrap: Vec<String>) -> DhtConfig {
 /// it in a registry for `role`.
 async fn registry_for(bootstrap: &[String], role: Role, cfg: &DhtConfig) -> DhtRegistry {
     let mut builder = Dht::builder();
+    // The default per-request timeout is tuned for the internet; on a loaded
+    // CI runner even loopback replies can land after it, so be generous.
+    builder.request_timeout(Duration::from_secs(5));
     if !bootstrap.is_empty() {
         builder.bootstrap(
             &bootstrap
@@ -44,9 +47,22 @@ async fn registry_for(bootstrap: &[String], role: Role, cfg: &DhtConfig) -> DhtR
         .expect("the DHT node task panicked")
         .expect("binding the DHT node");
     let dht = dht.as_async();
-    let bootstrapped = tokio::time::timeout(Duration::from_secs(20), dht.bootstrapped())
-        .await
-        .expect("the testnet bootstrap timed out");
+    // `bootstrapped()` is a find_node-for-ourself round, and a single round
+    // can come back empty on a loaded CI runner (the request timeout expires
+    // before the testnet node's loopback reply lands). Give the node repeated
+    // rounds until it has the testnet in its table — the same way the real
+    // app's supervisor keeps retrying against the public routers.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let mut bootstrapped = false;
+    while Instant::now() < deadline {
+        bootstrapped = tokio::time::timeout(Duration::from_secs(10), dht.bootstrapped())
+            .await
+            .expect("a bootstrapped() round hung");
+        if bootstrapped {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
     assert!(
         bootstrapped,
         "the node never bootstrapped to the local testnet"

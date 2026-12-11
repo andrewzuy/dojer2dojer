@@ -197,6 +197,10 @@ impl DhtRegistry {
     pub async fn start(cfg: &DhtConfig, role: Role) -> anyhow::Result<Self> {
         debug!("starting the DHT node (client mode)…");
         let mut builder = Dht::builder();
+        // The crate default (2 s) is tuned for fast internet peers; real
+        // Mainline routers are often slower to answer, and a query that
+        // "completes" with zero responders wastes a bootstrap round.
+        builder.request_timeout(Duration::from_secs(5));
         if !cfg.bootstrap_nodes.is_empty() {
             // EXTRA to the crate's default routers, not a replacement: a
             // single throttled or down router must not starve the bootstrap.
