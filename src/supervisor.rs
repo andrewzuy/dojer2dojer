@@ -24,11 +24,12 @@
 //!   the run on a transient failure any more.
 //! - Address freshness: the DHT node runs on its *own* socket, so our
 //!   re-PUTs never keep the tunnel socket's NAT mapping alive — an expired
-//!   idle mapping can come back on a different port. The exchange wait
-//!   therefore refreshes STUN from the tunnel socket on the same slice
-//!   cadence (re-publishing + re-arming the heartbeat when the port
-//!   changed), and verifies once more right before the punch phase, so the
-//!   published address is the one the punch really appears from.
+//!   idle mapping can come back on a different port. A STUN-discovered
+//!   address is trusted for [`STUN_ADDRESS_TTL`]; once it ages past that,
+//!   the exchange wait refreshes STUN from the tunnel socket (re-publishing
+//!   + re-arming the heartbeat when the port changed), including a final
+//!     verification right before the punch phase, so the published address
+//!     is the one the punch really appears from.
 //!
 //! Exits only on:
 //! - user abort (q / Esc / Ctrl-C) — clean exit,
@@ -66,6 +67,14 @@ const STABLE_SECS: u64 = 30;
 /// the window re-PUTs our DHT record and re-queries the peer's, so a lost
 /// write converges within one window.
 const PHASE_RETRY_SECS: u64 = 10;
+
+/// How long a STUN-discovered public address is trusted as-is. Re-discovery
+/// (a refresh Binding Request from the tunnel socket) only happens once the
+/// address is older than this TTL — inside the window the address is used
+/// for publishing and punching without re-querying. A refresh that goes
+/// unanswered does not reset the clock, so it is retried on the next slice
+/// until one answers.
+const STUN_ADDRESS_TTL: Duration = Duration::from_secs(180);
 
 /// Exponential backoff with full jitter, keyed off the number of the just-failed
 /// attempt (1-based): a delay uniform in `[0, min(MAX, BASE * 2^(n-1)))` seconds.
@@ -621,6 +630,8 @@ async fn resolve_addrs_dht(
     // surfaces as a retryable exchange error.
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Active));
     let mut public_addr = discover_public_addr_retried(socket, &cfg.stun_servers, ui).await?;
+    // The address is trusted for [`STUN_ADDRESS_TTL`] from this moment.
+    let mut stun_at = Instant::now();
     info!(%public_addr, "discovered public address");
     ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
     ui.emit(TuiEvent::Phase(Phase::Stun, PhaseStatus::Done));
@@ -659,14 +670,16 @@ async fn resolve_addrs_dht(
         };
         match outcome {
             Ok(Some(announcement)) => {
-                // Final pre-punch verification: the wait may have taken a
-                // while, and the punch phase must never start on a stale
-                // address. One STUN round trip from the tunnel socket; if the
-                // NAT re-mapped us in the meantime, re-publish the new
-                // address (and move the heartbeat onto it) before handing
-                // over. A failed refresh is not fatal — the mapping is
-                // best-effort, and the punch's own packets keep it warm.
-                if let Some(fresh) = refresh_public_addr(socket, &cfg.stun_servers).await
+                // Final pre-punch verification — only when the address has
+                // aged past its TTL; a freshly discovered address is trusted
+                // for the whole [`STUN_ADDRESS_TTL`] window. One STUN round
+                // trip from the tunnel socket; if the NAT re-mapped us in the
+                // meantime, re-publish the new address (and move the heartbeat
+                // onto it) before handing over. A failed refresh is not fatal
+                // — the mapping is best-effort, and the punch's own packets
+                // keep it warm.
+                if stun_at.elapsed() >= STUN_ADDRESS_TTL
+                    && let Some(fresh) = refresh_public_addr(socket, &cfg.stun_servers).await
                     && fresh != public_addr
                 {
                     info!(
@@ -716,27 +729,30 @@ async fn resolve_addrs_dht(
             _ = tokio::time::sleep(Duration::from_secs(PHASE_RETRY_SECS)) => {}
             _ = wait_aborted(ui) => return Err(anyhow::anyhow!("aborted by the user")),
         }
-        debug!(
-            "no peer record within {PHASE_RETRY_SECS}s — refreshing and re-announcing our address"
-        );
+        debug!("no peer record within {PHASE_RETRY_SECS}s — re-announcing our address");
         // The DHT node has its own socket — our re-PUTs do NOT keep the
         // tunnel socket's NAT mapping alive, and a NAT that expires the idle
-        // mapping may hand out a *different* port on the next packet. Refresh
-        // STUN from the tunnel socket on the same cadence: it keeps the
-        // mapping warm and catches a re-mapped port early, so the record we
-        // re-announce is the address the punch phase will really appear from.
-        if let Some(fresh) = refresh_public_addr(socket, &cfg.stun_servers).await
-            && fresh != public_addr
+        // mapping may hand out a *different* port on the next packet. Once
+        // the discovered address has aged past [`STUN_ADDRESS_TTL`], refresh
+        // STUN from the tunnel socket (kept warm by the slice cadence): it
+        // catches a re-mapped port, so the record we re-announce is the
+        // address the punch phase will really appear from. Inside the TTL
+        // window the address is trusted as-is.
+        if stun_at.elapsed() >= STUN_ADDRESS_TTL
+            && let Some(fresh) = refresh_public_addr(socket, &cfg.stun_servers).await
         {
-            info!(
-                old = %public_addr,
-                new = %fresh,
-                "public address changed — re-announcing the new one"
-            );
-            public_addr = fresh;
-            let reg = registry.as_mut().expect("registry initialized above");
-            reg.arm_heartbeat(public_addr, setup.role, interval);
-            ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
+            stun_at = Instant::now();
+            if fresh != public_addr {
+                info!(
+                    old = %public_addr,
+                    new = %fresh,
+                    "public address changed — re-announcing the new one"
+                );
+                public_addr = fresh;
+                let reg = registry.as_mut().expect("registry initialized above");
+                reg.arm_heartbeat(public_addr, setup.role, interval);
+                ui.emit(TuiEvent::OwnAddr(public_addr.to_string()));
+            }
         }
         let reg = registry.as_mut().expect("registry initialized above");
         if let Err(e) = reg.publish(public_addr, setup.role).await {
