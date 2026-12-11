@@ -42,7 +42,6 @@
 //!   non-zero exit.
 
 use std::net::SocketAddr;
-use std::os::fd::{AsRawFd, FromRawFd};
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -66,20 +65,6 @@ const BASE_BACKOFF_SECS: u64 = 2;
 const MAX_BACKOFF_SECS: u64 = 30;
 /// A tunnel up for at least this long resets the backoff clock.
 const STABLE_SECS: u64 = 30;
-
-/// A fresh owner of a UDP socket's fd, via `dup()`. Both fds refer to the
-/// SAME underlying socket — same local port, same NAT mapping — so a clone
-/// can be handed to quinn (std) or tokio while the master stays alive for
-/// the next attempt.
-fn dup_udp_socket(master: &std::net::UdpSocket) -> std::io::Result<std::net::UdpSocket> {
-    let dup = unsafe { libc::dup(master.as_raw_fd()) };
-    if dup < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    // SAFETY: `dup` returned a fresh, valid fd referring to the same socket;
-    // ownership transfers to the returned UdpSocket.
-    Ok(unsafe { std::net::UdpSocket::from_raw_fd(dup) })
-}
 
 /// No negotiation phase may sit idle longer than this: a wait longer than
 /// the window re-PUTs our DHT record and re-queries the peer's, so a lost
@@ -184,8 +169,13 @@ pub async fn run(cfg: &Config, cli: &Cli, ui: &TuiHandle) -> anyhow::Result<()> 
     // `dup`s of the master fd), so the address in the DHT record is always
     // the address the next attempt really appears from.
     let master = std::net::UdpSocket::bind("0.0.0.0:0").context("binding UDP socket")?;
-    let async_fd = dup_udp_socket(&master).context("duplicating the tunnel socket")?;
-    // tokio only registers non-blocking fds.
+    // std::net::UdpSocket::try_clone is the portable `dup` (dup2 on Unix, a
+    // WSA duplicate on Windows): the clone refers to the SAME underlying
+    // socket — same local port, same NAT mapping.
+    let async_fd = master
+        .try_clone()
+        .context("duplicating the tunnel socket")?;
+    // tokio only registers non-blocking fds (a no-op on Windows).
     async_fd
         .set_nonblocking(true)
         .context("setting the socket clone non-blocking")?;
@@ -419,10 +409,12 @@ async fn run_attempt(
     // 5. QUIC endpoint on the punched socket.
     let keep_alive = (cfg.keep_alive_interval_secs > 0)
         .then(|| Duration::from_secs(cfg.keep_alive_interval_secs));
-    // A std clone of the master fd for quinn — the master survives for the
-    // next attempt (same NAT mapping, same announced address).
-    let std_socket =
-        dup_udp_socket(&tunnel.master).context("duplicating the tunnel socket for quinn")?;
+    // A std clone of the master socket for quinn — the master survives for
+    // the next attempt (same NAT mapping, same announced address).
+    let std_socket = tunnel
+        .master
+        .try_clone()
+        .context("duplicating the tunnel socket for quinn")?;
     let server_config = match setup.role {
         Role::Server => Some(quic::build_server_config(cert_chain, key, keep_alive)?),
         Role::Client => None,

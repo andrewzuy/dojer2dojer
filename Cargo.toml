@@ -21,7 +21,6 @@ quinn = "0.11"
 rcgen = "0.13"
 sha2 = "0.10"
 hex = "0.4"
-libc = "0.2"
 ratatui = { version = "0.30", features = ["crossterm"] }
 crossterm = "0.29"
 mainline = "8.0.1"

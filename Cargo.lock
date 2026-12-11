@@ -1185,7 +1185,6 @@ dependencies = [
  "clap",
  "crossterm",
  "hex",
- "libc",
  "mainline",
  "quinn",
  "rand 0.9.5",
