@@ -5,7 +5,7 @@
 //! is derived deterministically:
 //!
 //! ```text
-//! signing key = ed25519( SHA-256("p2p-tunnel dht " <secret> " " <role>) )
+//! signing key = ed25519( SHA-256("p2p-tunnel dht v1 " <secret> " " <role>) )
 //! ```
 //!
 //! so each side knows the peer's *public* key without any extra configuration

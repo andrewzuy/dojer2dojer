@@ -38,11 +38,12 @@ Type one address into the other machine, and a normal TCP tool (`ssh`,
 └────────────────────────┘                         └────────────────────────┘
 ```
 
-**The killer detail:** each side creates **one UDP socket up front and reuses
-it for the entire session** — STUN discovery, hole punching, and finally the
-QUIC endpoint (quinn takes ownership of it). Creating a new socket would get a
-new NAT mapping and close the freshly-punched hole, so this reuse is what
-makes the design work.
+**The killer detail:** each side binds **one UDP socket for the entire app
+life** and reuses it everywhere — STUN discovery, hole punching, and every
+QUIC endpoint (quinn gets duplicates of it). A fresh socket would mean a new
+NAT mapping, an announced address the peer no longer hears from, and a closed
+punch hole — with one socket, the announced address and the live socket are
+the same thing across every retry.
 
 ---
 
@@ -129,9 +130,11 @@ fallback: each side prints its address, you exchange them out-of-band, and
 each enters the other's into the prompt (validated, re-prompted on bad
 input). It is a **CLI-only** mode: there is no in-TUI toggle.
 
-> **Addresses are session-scoped.** The port (and sometimes the IP) changes
-> every time the process runs, and the NAT mapping goes away when the process
-> exits or the binding expires. There is no persistent "tunnel address" —
+> **Addresses are session-scoped, stable within a session.** The port (and
+> sometimes the IP) changes each time the process runs; while it runs, the
+> same socket — and therefore the same announced `ip:port` — is kept across
+> every retry and re-negotiation. The NAT mapping goes away when the process
+> exits or the binding expires, so there is no persistent "tunnel address" —
 > exchange a fresh address for every session.
 
 ### 4. UDP hole punching
@@ -177,9 +180,10 @@ The tunnel is a **reconnect supervisor**, not a one-shot process. When the
 QUIC connection drops — or a STUN/punch/handshake step fails after the tunnel
 starts — the supervisor backs off (2 s, 4 s, 8 s … capped at 30 s, full jitter, and
 the backoff clock resets if the tunnel stayed up at least 30 s) and re-negotiates
-everything from scratch: fresh STUN, fresh exchange, fresh punch, fresh
-handshake, fresh tunnel. Each attempt gets a new NAT mapping and a new peer
-address — nothing is reused. The escalation status line (`tunnel dropped —
+everything: the address is re-verified (or freshly re-discovered once it ages
+past its 180 s TTL) and re-announced to the DHT, then a fresh punch, a fresh
+handshake, a fresh tunnel — all on the same socket, so the announced address
+is always the address that actually works. The escalation status line (`tunnel dropped —
 retrying in …`) explains what is happening without interrupting the pane.
 
 User abort (`q` / Esc / Ctrl-C) always exits cleanly. Setup errors and
@@ -412,47 +416,183 @@ steps — and only a terminal condition (e.g. setup errors) exits non-zero.
 
 ## DHT address exchange (the default)
 
-When a usable `[dht]` table is configured — just a shared `secret` — both
-machines exchange addresses automatically over the **BitTorrent Mainline
-DHT** (BEP 5 + BEP 44), using the [`mainline`](https://crates.io/crates/mainline)
-crate. No accounts, no bots, no copy/paste:
+When a usable `[dht]` table is configured — just a shared `secret` — the two
+machines exchange addresses automatically over the **BitTorrent Mainline DHT**
+(BEP 5 routing + BEP 44 mutable items), using the [`mainline`](https://crates.io/crates/mainline)
+crate. No accounts, no bots, no copy/paste: the DHT is a distributed
+key-value store, and the secret tells each side **which key to write to and
+which key to read**.
 
-- Each side derives an ed25519 key pair from the shared secret and its
-  **role**: `signing_key = ed25519(SHA-256("p2p-tunnel dht v1" <secret> <role>))`.
-  The peer's key is the derivation under the **opposite** role — so both
-  sides know where to look without exchanging any key material, and only
-  someone holding the secret can write a record.
-- Each side PUTs its announcement — a BEP 44 *mutable item*
-  `<unix-ts> <ip:port> <role>` — under its own key, and GETs the peer's
-  under the peer's key. The DHT storage nodes enforce the mutable item's
-  sequence number, so a stale record can never masquerade as a newer one.
-- The DHT node runs in **client mode** (outbound UDP only — both PUT and GET
-  work behind NAT because responses return through the same mapping the
-  query opened) and lives for the whole app: one node is created lazily on
-  the first attempt and shared across attempts.
+This section is the deep dive — the short version lives in
+[How it works → Peer address exchange](#3-peer-address-exchange--the-mainline-dht).
 
-The exchange is **pull-only** (the DHT has no push channel), so the
-supervisor polls the peer's record every 10 s, re-PUTting its own record on
-the same cadence — a lost write converges within one window. Concretely:
+### The idea: the role picks the key
 
-- a record older than 10 minutes (by the publisher's clock) is treated as
-  stale and ignored — a dead peer's address is never punched;
-- a background **presence heartbeat** re-PUTs the record every
-  `announce_interval_secs` for the life of the process, so the peer's
-  staleness gate never rejects a live peer's record — even after a NAT
-  rebind, the next attempt's fresh STUN + publish moves the record;
-- a same-role record (both sides configured the same role) is rejected with
-  a clear misconfiguration message instead of being punched;
-- the record carries the role, and the lookup only ever reads the
-  *opposite* role's key — a same-role pair never even finds each other.
+From the shared secret and a machine's **role**, each side derives an ed25519
+key pair deterministically:
 
-This is **the default**, not an opt-in. The app **never falls back to the
-manual prompt automatically** — an unreachable DHT, a bootstrap failure, or
-a timeout is retried with a logged reason instead. The manual mode is only
-entered by explicit operator desire: `--manual` at startup (CLI mode only —
-there is no in-TUI toggle). `--dht` validates and errors early on a missing
-table. Without a usable `[dht]` table the default is manual — there is
-nothing else to run.
+```text
+SHA-256("p2p-tunnel dht v1 <secret> client")  ──►  ed25519 keypair K_client
+SHA-256("p2p-tunnel dht v1 <secret> server")  ──►  ed25519 keypair K_server
+```
+
+(the pieces are concatenated with spaces: domain ‖ secret ‖ role — the domain
+prefix means a secret reused for any other purpose can never derive the same
+key.)
+
+In the Mainline DHT, **a public key is the address of a record**: a BEP 44
+mutable item stored under `K_server` lives at `SHA-1(K_server)`, and any node
+that knows the public key can find and verify it. So each side:
+
+- **writes** its announcement under its **own** role's key, and
+- **reads** only under the **opposite** role's key.
+
+```text
+                  shared secret — NEVER sent over the network
+                                 │
+                ┌────────────────┴────────────────┐
+                ▼                                 ▼
+        K_client                            K_server
+   (derived, client role)              (derived, server role)
+        │    ▲                                ▲    │
+        │    │                                │    │
+  writes here                          writes here
+  reads from ──────────────────────►  reads from
+        │                                   ▲
+        ▼                                   │
+  Machine A (client)  ◄── DHT storage ──►  Machine B (server)
+                          nodes (BEP 5)
+```
+
+Both keys are derived locally from the shared secret, so **no key material is
+ever exchanged** — each side independently knows exactly where to look. And
+because records are ed25519-signed, only someone who *holds the secret* can
+write under either key: a DHT observer who sees the record cannot forge or
+modify it.
+
+### The record
+
+Each announcement is one BEP 44 *mutable item*:
+
+```text
+value   "<unix-ts> <ip:port> <role>"     e.g.  1765498315 203.0.113.7:48000 server
+sig     ed25519 signature over the item's fields, by the role's key
+seq     the publisher's wall-clock time in milliseconds
+target  SHA-1(pubkey of the role)         — the DHT "address" of the record
+```
+
+The `seq` field is BEP 44's write-ordering rule: a storage node accepts a
+write only if the incoming `seq` is **strictly greater** than the one it
+stores. We set `seq = now_ms()` (kept monotonic within the process, immune to
+an NTP step), so every new announcement replaces every older copy — including
+leftovers from previous runs of the app that a compare-and-swap scheme could
+never reconcile. No read-before-write, no CAS retry loops, no way for a stale
+replica to wedge the publisher.
+
+### The exchange, end to end
+
+One `DhtRegistry` (one DHT node, one routing table) is created per process on
+the first attempt and **kept for the whole app life** — the routing table is
+the expensive part, and a transient error (a throttled router, one failed
+PUT) must never throw it away. Configured `bootstrap_nodes` are *added to*
+the crate's built-in public Mainline routers, so one throttled router can't
+starve the bootstrap.
+
+```text
+        Machine A (role: server)                    Machine B (role: client)
+┌───────────────────────────────────────┐  ┌───────────────────────────────────────┐
+│ 1. DHT node bootstraps (≤ 20 s):      │  │ 1. DHT node bootstraps (≤ 20 s):      │
+│    public Mainline routers + config   │  │    public Mainline routers + config   │
+│ 2. STUN discover → own public ip:port │  │ 2. STUN discover → own public ip:port │
+│ 3. PUT  "<ts> A:port server"          │  │ 3. PUT  "<ts> B:port client"          │
+│      under K_server (signed)          │  │      under K_client (signed)          │
+│ 4. poll every 10 s:                   │  │ 4. poll every 10 s:                   │
+│      GET K_client                     │  │      GET K_server                     │
+│      (re-PUT own record each tick)    │  │      (re-PUT own record each tick)    │
+│              │                        │  │            │                          │
+│              └──── each finds the other's fresh record (≤ timeout_secs) ──┘      │
+│ 5. validate the record: opposite role, not stale (≤ 10 min by publisher's clock) │
+│ 6. simultaneous UDP hole punching at the peer's ip:port                          │
+│ 7. QUIC handshake over the punched socket → tunnel up                            │
+│ 8. background heartbeat: re-PUT own record every announce_interval_secs          │
+└───────────────────────────────────────┘  └───────────────────────────────────────┘
+```
+
+The DHT has no push channel, so the exchange is **pull-only**: the polling
+loop both *reads* the peer's record and *re-writes* its own on every 10 s
+tick, so a lost or partially-stored PUT converges within one window. The
+exchange completes when each side holds a **fresh** record for the peer; both
+sides then proceed to hole punching with matching, live addresses.
+
+### Why the record never goes stale: one socket, one address
+
+A DHT record is only useful if it points at a socket that is **still alive
+and still mapped by its NAT**. Two invariants guarantee that:
+
+1. **One UDP socket for the whole app life.** STUN discovery, hole punching,
+   and every QUIC endpoint all run on duplicates of the single bound socket.
+   The NAT mapping — and therefore the announced `ip:port` — is identical
+   across every attempt. (This is the fix for a classic livelock: if each
+   retry bound a *fresh* socket, each side would announce the *previous*
+   attempt's port, and both would punch each other's dead sockets forever.)
+2. **The announced address is re-verified, not blindly cached.** A freshly
+   discovered address is trusted for `STUN_ADDRESS_TTL` (180 s). Within that
+   window, each retry sends a light STUN round that keeps the NAT mapping warm
+   and detects drift; only when the address ages past the TTL does the app do
+   a full re-discovery — and a re-discovered address is immediately
+   re-announced to the DHT and the heartbeat re-armed, so the record can
+   never describe an address the app has stopped using.
+
+```text
+      t = 0 s                t = 180 s               t = 360 s
+        │                     │                        │
+        ▼ STUN discover       ▼ TTL expired            ▼ TTL expired
+   ┌─────────────┐        ┌─────────────┐         ┌──────────────┐
+   │ PUT record  │        │ STUN refresh│         │ STUN re-discover
+   │ + punch     │        │ (keep-warm, │         │ + re-PUT record
+   │ (attempts   │        │  drift check)│        │ + re-arm heartbeat
+   │  1..N here) │        └─────────────┘         └──────────────┘
+   └─────────────┘               │                        │
+        ▲                        ▼                        ▼
+        │            same address → keep punching   address changed →
+        │            the same announced socket       re-announce happens
+        └──────────────────────────────────────────────────────────────►
+             the DHT record always describes the socket that is live now
+```
+
+### Stale-safety
+
+- **Only ever writes its own record** — the peer's key is read, never
+  modified, so the two sides can never clobber each other.
+- **Rejects stale records**: anything older than 10 minutes by the publisher's
+  clock (`MAX_ANNOUNCE_AGE`) is ignored — a dead peer's address is never
+  punched. Future timestamps are accepted (the publisher's clock may run
+  ahead).
+- **Rejects same-role records**: a record under the key you read that declares
+  *your* role means both configs picked the same role — surfaced as a clear
+  misconfiguration error, never punched.
+- **Presence heartbeat**: re-PUTs the record every `announce_interval_secs`
+  for the life of the process, so a live peer's record stays inside your
+  staleness gate even while the tunnel is up. When the process exits, the
+  record simply ages out.
+- **Role-seeded namespaces**: a same-role pair never even finds each other —
+  the exchange times out loudly instead of tunneling incorrectly.
+
+### Failure behavior
+
+The exchange is **retryable and never a silent fallback**:
+
+| Failure | What happens |
+|---------|--------------|
+| Bootstrap slow / routers unresponsive | The attempt fails after 20 s; the supervisor retries with backoff — routing table kept |
+| PUT rejected / storage error | Logged, retried on the next 10 s tick — the DHT node and its routing table survive |
+| Peer record not found within `timeout_secs` | Logged with the reason; the exchange is retried |
+| Stale / malformed / same-role record | Ignored, or surfaced as a misconfiguration — never punched |
+| `--dht` without a usable `[dht]` table | Hard error at startup — no falling through to manual |
+
+The manual "type the peer's address" prompt is reached **only** via the
+explicit `--manual` flag (CLI mode only; there is no in-TUI toggle) — that is
+deliberate: automation is never silently given up.
 
 ### Set it up
 
@@ -466,7 +606,8 @@ nothing else to run.
    secret = "shared-secret"   # identical on BOTH machines
    # timeout_secs = 120       # optional; default 120
    # announce_interval_secs = 60  # optional; presence heartbeat, 0 = off
-   # bootstrap_nodes = ["router.bittorrent.com:6881"]  # optional
+   # bootstrap_nodes = ["router.bittorrent.com:6881"]  # optional; ADDED to
+   #   the built-in public Mainline routers, useful for a private testnet
    ```
 
    Nothing else: no tokens, no peer ids, no per-machine values. The two
@@ -478,35 +619,12 @@ nothing else to run.
    ```
 
    The exchange happens automatically — no flag needed. Each side
-   bootstraps to the DHT (the public Mainline routers by default, or the
-   `bootstrap_nodes` list), announces its address, and waits (up to
+   bootstraps to the DHT, announces its address, and waits (up to
    `timeout_secs`) for the peer's. On success it proceeds straight to hole
-   punching; on timeout or error it logs the reason and retries — switching
-   to the manual prompt requires an explicit `--manual` flag.
+   punching; on timeout or error it logs the reason and retries.
 
-### How it stays stale-safe
-
-- It **only ever writes its own record** under its own role's key; records
-  under the peer's key are only ever read, never modified — the two sides
-  can never clobber each other.
-- It **orders its own writes** by the mutable item's sequence number
-  (read-modify-write), so concurrent retries never lose an update.
-- It **rejects stale records by timestamp**: a record left over from a
-  previous run would otherwise be accepted as a peer address whose NAT
-  mapping is long gone. Records older than 10 minutes are ignored, and a
-  *fresh* announcement from a peer that started before us is still
-  accepted (future timestamps — the publisher's clock running ahead — are
-  fine too).
-- The **presence heartbeat** keeps a live peer's record fresh even while
-  the tunnel is up, so the record the peer reads always points at a live
-  socket; when the process exits, the record simply ages out.
-- **Roles are not negotiated** — you pick yours at setup (and the role
-  seeds the key derivation), so both sides always look in the right place.
-  A same-role pair times out loudly rather than tunneling incorrectly.
-
-The record format is `<unix-ts> <ip:port> <role>`; anything else under the
-key (or nothing at all) is ignored until the deadline.
-
+Anything else under a key (or nothing at all) is ignored until the deadline;
+the record format above is the only thing either side accepts.
 ## Configuration reference (`config.toml`)
 
 The file is optional to *find* (`--config` selects it, default `./config.toml`)
@@ -525,7 +643,7 @@ typing a key name wrong won't error out, so copy the shipped sample.
 | `[dht].secret` | `string` | unset | The shared secret for the DHT key derivation. Both sides must use the same value; without it the table is treated as unusable and the exchange falls back to manual. |
 | `[dht].timeout_secs` | `u64` | `120` | How long to wait for the peer's DHT record before retrying the exchange. |
 | `[dht].announce_interval_secs` | `u64` | `60` | How often to re-PUT our address while running — the presence heartbeat that keeps the record inside the peer's staleness gate. `0` disables the heartbeat. |
-| `[dht].bootstrap_nodes` | `["ip:port", …]` | public Mainline routers | Bootstrap nodes for the DHT (hostnames OK). Point at a private/local testnet for drills or airgapped setups. |
+| `[dht].bootstrap_nodes` | `["ip:port", …]` | public Mainline routers + these | Bootstrap nodes for the DHT (hostnames OK) — **added to** the crate's built-in public Mainline routers, not replacing them. Point at a private/local testnet for drills or airgapped setups. |
 
 The shipped sample `config.toml` (in the repo root) has the `role` key,
 both side keys, and the `[dht]` table commented out with instructions;
@@ -753,7 +871,7 @@ General debug moves:
 
 ```sh
 cargo build                # compile
-cargo test                 # ~101 tests (96 unit + 5 integration)
+cargo test                 # ~103 tests (98 unit + 5 integration)
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all -- --check
 cargo run -- --verbose     # run with debug logging
