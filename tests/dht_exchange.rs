@@ -10,7 +10,7 @@
 //! - a peer that never published yields `Ok(None)` (the supervisor keeps
 //!   polling), not an error.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use mainline::{Dht, Testnet};
@@ -37,9 +37,13 @@ fn test_cfg(bootstrap: Vec<String>) -> DhtConfig {
 /// it in a registry for `role`.
 async fn registry_for(bootstrap: &[String], role: Role, cfg: &DhtConfig) -> DhtRegistry {
     let mut builder = Dht::builder();
-    // The default per-request timeout is tuned for the internet; on a loaded
-    // CI runner even loopback replies can land after it, so be generous.
-    builder.request_timeout(Duration::from_secs(5));
+    // Bind to loopback explicitly (the default is 0.0.0.0). On Windows a
+    // wildcard-bound socket's source-address selection for loopback
+    // destinations is unreliable, and the testnet nodes reply from
+    // 127.0.0.1 — with a wildcard bind the replies can be dropped before
+    // the node ever sees them. This is how mainline's own tests build
+    // client nodes for a local testnet.
+    builder.bind_address(Ipv4Addr::LOCALHOST);
     if !bootstrap.is_empty() {
         builder.bootstrap(
             &bootstrap
