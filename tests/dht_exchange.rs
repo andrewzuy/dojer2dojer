@@ -18,6 +18,12 @@ use p2p_tunnel_lib::config::DhtConfig;
 use p2p_tunnel_lib::dht::DhtRegistry;
 use p2p_tunnel_lib::role::Role;
 
+/// The two tests each spin up a local testnet plus several DHT actor
+/// threads. Cargo runs tests in a binary in parallel by default, and on a
+/// small CI runner that oversubscribes the CPU enough for loopback replies
+/// to blow past the request timeout — serialize them.
+static TESTNET_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 fn test_cfg(bootstrap: Vec<String>) -> DhtConfig {
     DhtConfig {
         secret: "integration-secret".into(),
@@ -90,9 +96,10 @@ where
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_sides_exchange_addresses_over_a_local_dht() {
-    // A 3-node seeded testnet on 127.0.0.1 — the local stand-in for the
-    // public Mainline routers.
-    let testnet = tokio::task::spawn_blocking(|| Testnet::builder(3).build().expect("testnet"))
+    let _guard = TESTNET_LOCK.lock().await;
+    // A 5-node seeded testnet on 127.0.0.1 — the local stand-in for the
+    // public Mainline routers (extra nodes = extra responders per round).
+    let testnet = tokio::task::spawn_blocking(|| Testnet::builder(5).build().expect("testnet"))
         .await
         .expect("the testnet task panicked");
     let cfg = test_cfg(testnet.bootstrap.clone());
@@ -164,7 +171,8 @@ async fn two_sides_exchange_addresses_over_a_local_dht() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_silent_peer_is_none_not_an_error() {
-    let testnet = tokio::task::spawn_blocking(|| Testnet::builder(3).build().expect("testnet"))
+    let _guard = TESTNET_LOCK.lock().await;
+    let testnet = tokio::task::spawn_blocking(|| Testnet::builder(5).build().expect("testnet"))
         .await
         .expect("the testnet task panicked");
     let cfg = test_cfg(testnet.bootstrap.clone());
